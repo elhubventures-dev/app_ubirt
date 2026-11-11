@@ -995,7 +995,7 @@ export const supabaseApi = {
   },
 
   async search(query, options = {}) {
-    const q = query.trim();
+    const q = query.trim().replace(/^@+/, "");
     if (!q) return { users: [], posts: [], tags: [] };
 
     const supabase = getDataClient();

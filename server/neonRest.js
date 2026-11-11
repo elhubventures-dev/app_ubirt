@@ -57,6 +57,33 @@ function assertIdent(name, label = "identifier") {
   return name;
 }
 
+/**
+ * Strip PostgREST embed / nested-select segments before comma-splitting.
+ * e.g. "*, profiles:user_id (username, display_name)" → "*"
+ * so inner columns are not applied to the parent table.
+ */
+function stripPostgrestEmbeds(select) {
+  let out = "";
+  let depth = 0;
+  for (const ch of String(select || "")) {
+    if (ch === "(") {
+      depth += 1;
+      continue;
+    }
+    if (ch === ")") {
+      depth = Math.max(0, depth - 1);
+      continue;
+    }
+    if (depth === 0) out += ch;
+  }
+  // Drop leftover embed aliases like "profiles:user_id" left before "("
+  return out
+    .split(",")
+    .map((c) => c.trim())
+    .filter((c) => c && !c.includes(":") && !c.includes("!") && !c.includes("."))
+    .join(", ");
+}
+
 function parseInList(value) {
   if (Array.isArray(value)) return value;
   if (typeof value === "string") {
@@ -147,18 +174,13 @@ export async function runNeonRest(payload) {
   const whereSql = buildWhere(filters, values);
 
   if (action === "select") {
-    const cols = (payload.select || "*")
-      .split(",")
-      .map((c) => c.trim())
-      .filter(Boolean)
-      .map((c) => {
-        if (c === "*") return "*";
-        // PostgREST embeds / aliases unsupported — skip fragments from nested selects
-        if (c.includes("(") || c.includes("!") || c.includes(".") || c.includes(")")) return null;
-        return assertIdent(c, "select column");
-      })
-      .filter(Boolean)
-      .join(", ") || "*";
+    const cols =
+      stripPostgrestEmbeds(payload.select || "*")
+        .split(",")
+        .map((c) => c.trim())
+        .filter(Boolean)
+        .map((c) => (c === "*" ? "*" : assertIdent(c, "select column")))
+        .join(", ") || "*";
 
     let q = `select ${cols} from public.${table}${whereSql}`;
     if (payload.order?.column) {
