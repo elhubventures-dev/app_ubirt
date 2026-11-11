@@ -260,13 +260,48 @@ export async function runNeonRest(payload) {
   throw new Error(`Unsupported action: ${action}`);
 }
 
+/** Client RPCs used by supabaseApi.js that exist in neon/migrations. */
 export const ALLOWED_RPCS = new Set([
-  "create_notification",
-  "unlock_achievement",
-  "unlock_badge",
-  "convert_gift_coins",
+  "add_group_members",
+  "add_user_xp",
+  "answer_profile_question",
+  "apply_referral_code",
   "confirm_age_gate",
+  "convert_gift_coins",
+  "create_direct_conversation",
+  "create_group_conversation",
+  "create_notification",
+  "create_post_poll",
+  "get_profile_view_count",
+  "increment_post_views",
+  "join_group_via_invite",
+  "promote_post",
+  "record_profile_link_click",
+  "record_profile_view",
+  "regenerate_group_invite",
+  "remove_group_member",
+  "request_gift_coin_withdrawal",
+  "review_report",
+  "send_creator_tip",
+  "send_gift",
+  "submit_profile_question",
+  "subscribe_to_creator",
+  "toggle_follow",
+  "unlock_badge",
+  "update_creator_monetization",
+  "update_group_member_role",
+  "vote_poll",
 ]);
+
+/** Match Supabase .rpc() scalars: { toggle_follow: true } → true */
+function unwrapRpcRow(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  const row = rows[0];
+  if (row == null || typeof row !== "object") return row;
+  const keys = Object.keys(row);
+  if (keys.length === 1) return row[keys[0]];
+  return row;
+}
 
 /**
  * @param {string} name
@@ -278,11 +313,14 @@ export async function runNeonRpc(name, args = {}, ctx = {}) {
   if (!ALLOWED_RPCS.has(fn)) {
     throw new Error(`RPC not allowed: ${fn}`);
   }
+  if (!ctx.userId) {
+    throw new Error("Not authenticated");
+  }
+
   const sql = getNeonSql();
 
-  // Neon has no Supabase auth.uid() — implement identity-bound RPCs with ctx.userId.
+  // Keep working age-gate path (no dependency on auth.uid stub).
   if (fn === "confirm_age_gate") {
-    if (!ctx.userId) throw new Error("Not authenticated");
     const rows = await sql`
       update public.profiles
       set age_confirmed_at = coalesce(age_confirmed_at, now())
@@ -293,12 +331,16 @@ export async function runNeonRpc(name, args = {}, ctx = {}) {
     return { data: rows[0].age_confirmed_at, error: null };
   }
 
-  const keys = Object.keys(args);
-  const values = keys.map((k) => args[k]);
-  const argList = keys.map((k, i) => `${assertIdent(k)} := $${i + 1}`).join(", ");
-  const q = keys.length
+  // Bind Clerk→Neon user into auth.uid() for the same statement (Neon HTTP is not sticky).
+  const keys = Object.keys(args || {});
+  const values = [ctx.userId, ...keys.map((k) => args[k])];
+  const argList = keys
+    .map((k, i) => `${assertIdent(k)} := $${i + 2}`)
+    .join(", ");
+  const callSql = keys.length
     ? `select * from public.${fn}(${argList})`
     : `select * from public.${fn}()`;
+  const q = `with _auth as (select set_config('request.jwt.claim.sub', $1, true)) ${callSql}`;
   const rows = await sql.query(q, values);
-  return { data: rows?.[0] ?? rows, error: null };
+  return { data: unwrapRpcRow(rows), error: null };
 }
