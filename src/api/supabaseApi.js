@@ -1,8 +1,8 @@
 import { getDataClient } from "@/lib/supabaseClient";
-import { uploadAvatar, uploadCover, uploadVoiceFile } from "@/api/storage";
+import { uploadAvatar, uploadChatAttachmentFile, uploadCover, uploadMediaFile, uploadVoiceFile } from "@/api/storage";
 import { normalizeNotificationPrefs } from "@/lib/notificationPreferences";
 import { getApiUrl } from "@/lib/apiBase";
-import { processImageUpload } from "@/lib/videoPipeline";
+import { processMediaUpload } from "@/lib/videoPipeline";
 import { inferMediaType } from "@/lib/media";
 import { getNotificationPath } from "@/lib/notificationLinks";
 import { sendPushNotification } from "@/lib/sendPush";
@@ -14,6 +14,7 @@ import { assertCleanText } from "@/lib/profanityFilter";
 import { getDataBackend, getRealtimeProvider } from "@/lib/platformConfig";
 import { getAccessToken } from "@/lib/authToken";
 import { subscribeAblyChat } from "@/lib/ablyClient";
+import { createSection2SupabaseMethods } from "@/api/section2SupabaseMethods";
 
 async function getUserId() {
   const supabase = getDataClient();
@@ -154,6 +155,14 @@ function mapMessageRow(m, userId, profileMap = {}, extras = {}) {
     sharedPostId: m.shared_post_id ?? null,
     sharedPost: extras.sharedPost ?? null,
     reactions: extras.reactions ?? [],
+    editedAt: m.edited_at ?? null,
+    forwardedFromId: m.forwarded_from_id ?? null,
+    fileName: m.file_name ?? null,
+    fileSize: m.file_size ?? null,
+    ppvPriceCoins: Number(m.ppv_price_coins ?? 0),
+    ppvUnlocked: !m.ppv_price_coins || m.sender_id === userId || Boolean(extras.ppvUnlocked),
+    isCallLog: Boolean(m.is_call_log),
+    callMeta: m.call_meta ?? null,
   };
 }
 
@@ -291,7 +300,17 @@ function mapPost(row, profile, liked, bookmarked, extras = {}) {
     coAuthorId: row.co_author_id ?? null,
     coAuthorUsername: extras.coAuthorUsername ?? null,
     coAuthorName: extras.coAuthorName ?? null,
+    coAuthorStatus: row.co_author_status ?? "accepted",
     poll: extras.poll ?? null,
+    media_urls: Array.isArray(row.media_urls) ? row.media_urls : [],
+    coverUrl: row.cover_url ?? null,
+    trimStart: row.trim_start ?? null,
+    trimEnd: row.trim_end ?? null,
+    scheduledAt: row.scheduled_at ?? null,
+    remixOf: row.remix_of ?? null,
+    remixType: row.remix_type ?? null,
+    ppvPriceCoins: Number(row.ppv_price_coins ?? 0),
+    createdAt: row.created_at ?? null,
   };
 }
 
@@ -943,55 +962,242 @@ export const supabaseApi = {
     const prevSince = new Date(since);
     prevSince.setDate(prevSince.getDate() - days);
 
-    const { count: followers } = await supabase
-      .from("follows")
-      .select("*", { count: "exact", head: true })
-      .eq("following_id", userId);
-    const { data: posts } = await supabase
-      .from("posts")
-      .select("views_count, likes_count, created_at")
-      .eq("user_id", userId)
-      .gte("created_at", since.toISOString());
-    const { data: prevPosts } = await supabase
-      .from("posts")
-      .select("views_count")
-      .eq("user_id", userId)
-      .gte("created_at", prevSince.toISOString())
-      .lt("created_at", since.toISOString());
-    const views = (posts ?? []).reduce((sum, p) => sum + (p.views_count ?? 0), 0);
-    const prevViews = (prevPosts ?? []).reduce((sum, p) => sum + (p.views_count ?? 0), 0);
-    const { data: profile } = await supabase
-      .from("profiles")
-      .select("gift_coins")
-      .eq("id", userId)
-      .single();
+    const [
+      { count: followers },
+      { data: posts },
+      { data: prevPosts },
+      { data: profile },
+      { data: followerRows },
+      { count: activeSubscribers },
+    ] = await Promise.all([
+      supabase
+        .from("follows")
+        .select("*", { count: "exact", head: true })
+        .eq("following_id", userId),
+      supabase
+        .from("posts")
+        .select("id, caption, media_url, views_count, likes_count, comments_count, subscribers_only, created_at")
+        .eq("user_id", userId)
+        .gte("created_at", since.toISOString()),
+      supabase
+        .from("posts")
+        .select("views_count")
+        .eq("user_id", userId)
+        .gte("created_at", prevSince.toISOString())
+        .lt("created_at", since.toISOString()),
+      supabase
+        .from("profiles")
+        .select("gift_coins")
+        .eq("id", userId)
+        .single(),
+      supabase
+        .from("follows")
+        .select("follower_id")
+        .eq("following_id", userId)
+        .limit(200),
+      supabase
+        .from("creator_subscriptions")
+        .select("*", { count: "exact", head: true })
+        .eq("creator_id", userId)
+        .gt("expires_at", new Date().toISOString()),
+    ]);
 
-    const chartDays = Math.min(days, 7);
-    const chartData = [];
-    for (let i = chartDays - 1; i >= 0; i -= 1) {
-      const dayStart = new Date();
-      dayStart.setHours(0, 0, 0, 0);
-      dayStart.setDate(dayStart.getDate() - i);
-      const dayEnd = new Date(dayStart);
-      dayEnd.setDate(dayEnd.getDate() + 1);
-      const dayViews = (posts ?? [])
+    const postList = posts ?? [];
+    const postIds = postList.map((p) => p.id);
+    const views = postList.reduce((sum, p) => sum + (p.views_count ?? 0), 0);
+    const totalLikes = postList.reduce((sum, p) => sum + (p.likes_count ?? 0), 0);
+    const totalComments = postList.reduce((sum, p) => sum + (p.comments_count ?? 0), 0);
+    const prevViews = (prevPosts ?? []).reduce((sum, p) => sum + (p.views_count ?? 0), 0);
+
+    let totalBookmarks = 0;
+    if (postIds.length) {
+      const { count: bmCount } = await supabase
+        .from("post_bookmarks")
+        .select("*", { count: "exact", head: true })
+        .in("post_id", postIds);
+      totalBookmarks = bmCount ?? 0;
+    }
+
+    let profileViews = 0;
+    try {
+      const { data: pvCount } = await supabase.rpc("get_profile_view_count", {
+        p_profile_id: userId,
+        p_days: days,
+      });
+      profileViews = Number(pvCount ?? 0);
+    } catch {
+      profileViews = 0;
+    }
+
+    // Audience locations from follower profiles
+    const followerIds = (followerRows ?? []).map((r) => r.follower_id).filter(Boolean);
+    const locationCounts = {};
+    if (followerIds.length) {
+      const { data: followerProfiles } = await supabase
+        .from("profiles")
+        .select("location")
+        .in("id", followerIds);
+      for (const fp of followerProfiles ?? []) {
+        const loc = (fp.location || "").trim();
+        if (!loc) continue;
+        locationCounts[loc] = (locationCounts[loc] || 0) + 1;
+      }
+    }
+    const locTotal = Object.values(locationCounts).reduce((s, c) => s + c, 0);
+    const topLocations = Object.entries(locationCounts)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 4)
+      .map(([label, count]) => ({
+        label,
+        count,
+        pct: locTotal > 0 ? Math.round((count / locTotal) * 100) : 0,
+      }));
+
+    const fmtDate = (d) => d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+    const chartBuckets = days <= 7 ? 7 : 10;
+    const bucketSpanMs = (days * 86400000) / chartBuckets;
+    const nowMs = Date.now();
+    const startMs = nowMs - days * 86400000;
+    const chartValues = [];
+    const chartLabels = [];
+
+    for (let i = 0; i < chartBuckets; i += 1) {
+      const bStart = startMs + i * bucketSpanMs;
+      const bEnd = i === chartBuckets - 1 ? nowMs + 1 : startMs + (i + 1) * bucketSpanMs;
+      const bucketViews = postList
         .filter((p) => {
-          const created = new Date(p.created_at);
-          return created >= dayStart && created < dayEnd;
+          const ts = new Date(p.created_at).getTime();
+          return ts >= bStart && ts < bEnd;
         })
         .reduce((sum, p) => sum + (p.views_count ?? 0), 0);
-      chartData.push(dayViews);
+      chartValues.push(bucketViews);
+      chartLabels.push(fmtDate(new Date(bStart)));
     }
-    const maxChart = Math.max(...chartData, 1);
+    const maxChart = Math.max(...chartValues, 1);
+
+    const startDate = new Date(startMs);
+    const midDate = new Date(startMs + (days * 86400000) / 2);
+    const endDate = new Date(nowMs);
+
+    const topPosts = [...postList]
+      .sort((a, b) => (b.views_count ?? 0) - (a.views_count ?? 0) || (b.likes_count ?? 0) - (a.likes_count ?? 0))
+      .slice(0, 5)
+      .map((p) => ({
+        id: p.id,
+        caption: p.caption || "Untitled post",
+        media_url: p.media_url,
+        views: p.views_count ?? 0,
+        likes: p.likes_count ?? 0,
+        comments: p.comments_count ?? 0,
+        subscribersOnly: Boolean(p.subscribers_only),
+      }));
 
     return {
       followers: followers ?? 0,
       views,
-      completionRate: Math.min(100, 40 + (posts?.length ?? 0) * 5),
+      completionRate: Math.min(100, 40 + postList.length * 5),
       earnings: profile?.gift_coins ?? 0,
-      chartData: chartData.map((v) => Math.max(8, Math.round((v / maxChart) * 100))),
+      chartData: chartValues.map((v) => Math.max(8, Math.round((v / maxChart) * 100))),
+      chartValues,
+      chartLabels,
+      dateRange: {
+        startLabel: fmtDate(startDate),
+        midLabel: fmtDate(midDate),
+        endLabel: fmtDate(endDate),
+      },
       growthPct: prevViews > 0 ? Math.round(((views - prevViews) / prevViews) * 100) : views > 0 ? 100 : 0,
+      topPosts,
+      demographics: {
+        topLocations,
+        engagement: {
+          likes: totalLikes,
+          comments: totalComments,
+          bookmarks: totalBookmarks,
+          profileViews,
+          activeSubscribers: activeSubscribers ?? 0,
+        },
+      },
     };
+  },
+
+  async getSavedPosts() {
+    const userId = await getUserId();
+    const supabase = getDataClient();
+    const { data: bookmarks, error: bmError } = await supabase
+      .from("post_bookmarks")
+      .select("post_id, created_at")
+      .eq("user_id", userId)
+      .order("created_at", { ascending: false })
+      .limit(60);
+    if (bmError) throw bmError;
+    const postIds = (bookmarks ?? []).map((b) => b.post_id).filter(Boolean);
+    if (!postIds.length) return [];
+
+    const [{ data: posts }, { data: likes }] = await Promise.all([
+      supabase
+        .from("posts")
+        .select("*, profiles:user_id (username, display_name, avatar_url)")
+        .in("id", postIds),
+      supabase.from("post_likes").select("post_id").eq("user_id", userId).in("post_id", postIds),
+    ]);
+    const likedSet = new Set((likes ?? []).map((l) => l.post_id));
+    const postMap = Object.fromEntries((posts ?? []).map((p) => [p.id, p]));
+    return postIds
+      .map((id) => postMap[id])
+      .filter(Boolean)
+      .map((row) => mapPost(row, row.profiles, likedSet.has(row.id), true));
+  },
+
+  async getLikedPosts() {
+    const userId = await getUserId();
+    const supabase = getDataClient();
+    const { data: likes, error: likeError } = await supabase
+      .from("post_likes")
+      .select("post_id, created_at")
+      .eq("user_id", userId)
+      .order("created_at", { ascending: false })
+      .limit(60);
+    if (likeError) throw likeError;
+    const postIds = (likes ?? []).map((l) => l.post_id).filter(Boolean);
+    if (!postIds.length) return [];
+
+    const [{ data: posts }, { data: bookmarks }] = await Promise.all([
+      supabase
+        .from("posts")
+        .select("*, profiles:user_id (username, display_name, avatar_url)")
+        .in("id", postIds),
+      supabase.from("post_bookmarks").select("post_id").eq("user_id", userId).in("post_id", postIds),
+    ]);
+    const bookmarkedSet = new Set((bookmarks ?? []).map((b) => b.post_id));
+    const postMap = Object.fromEntries((posts ?? []).map((p) => [p.id, p]));
+    return postIds
+      .map((id) => postMap[id])
+      .filter(Boolean)
+      .map((row) => mapPost(row, row.profiles, true, bookmarkedSet.has(row.id)));
+  },
+
+  async getRepostedPosts() {
+    const userId = await getUserId();
+    const supabase = getDataClient();
+    const { data: posts, error } = await supabase
+      .from("posts")
+      .select("*, profiles:user_id (username, display_name, avatar_url)")
+      .eq("user_id", userId)
+      .not("repost_of", "is", null)
+      .order("created_at", { ascending: false })
+      .limit(60);
+    if (error) throw error;
+    const list = posts ?? [];
+    if (!list.length) return [];
+
+    const postIds = list.map((p) => p.id);
+    const [{ data: likes }, { data: bookmarks }] = await Promise.all([
+      supabase.from("post_likes").select("post_id").eq("user_id", userId).in("post_id", postIds),
+      supabase.from("post_bookmarks").select("post_id").eq("user_id", userId).in("post_id", postIds),
+    ]);
+    const likedSet = new Set((likes ?? []).map((l) => l.post_id));
+    const bookmarkedSet = new Set((bookmarks ?? []).map((b) => b.post_id));
+    return list.map((row) => mapPost(row, row.profiles, likedSet.has(row.id), bookmarkedSet.has(row.id)));
   },
 
   async search(query, options = {}) {
@@ -1981,12 +2187,14 @@ export const supabaseApi = {
   async sendMessage(chatId, text, attachment, options = {}) {
     const userId = await getUserId();
     const supabase = getDataClient();
-    const { replyToId, sharedPostId } = options;
+    const { replyToId, sharedPostId, forwardedFromId, ppvPriceCoins = 0, isCallLog = false, callMeta = null } = options;
     let content = text?.trim() ?? "";
     let mediaUrl = null;
     let mediaType = null;
-
+    let fileName = null;
+    let fileSize = null;
     let mediaDuration = null;
+
     if (attachment?.type === "audio" && attachment.file) {
       const uploaded = await uploadVoiceFile(attachment.file, userId, chatId);
       mediaUrl = uploaded.publicUrl;
@@ -1995,8 +2203,20 @@ export const supabaseApi = {
         mediaDuration = Math.max(1, Math.round(attachment.durationMs / 100) / 10);
       }
       if (!content) content = "Voice message";
-    } else if (attachment) {
-      throw new Error("Only voice messages are supported as attachments right now.");
+    } else if (attachment?.existingUrl) {
+      mediaUrl = attachment.existingUrl;
+      mediaType = attachment.type || "file";
+      fileName = attachment.fileName ?? null;
+      fileSize = attachment.fileSize ?? null;
+    } else if (attachment?.file) {
+      const uploaded = await uploadChatAttachmentFile(attachment.file, userId, chatId);
+      mediaUrl = uploaded.publicUrl;
+      mediaType = uploaded.mediaType;
+      fileName = attachment.file.name ?? null;
+      fileSize = attachment.file.size ?? null;
+      if (!content) {
+        content = mediaType === "image" ? "Photo" : mediaType === "video" ? "Video" : fileName || "Attachment";
+      }
     }
 
     if (sharedPostId && !content) {
@@ -2007,25 +2227,36 @@ export const supabaseApi = {
       throw new Error("Message cannot be empty.");
     }
 
-    if (content) {
+    if (content && !isCallLog) {
       await assertCleanText(content, "Message");
     }
 
-    const { data, error } = await supabase
-      .from("messages")
-      .insert({
-        conversation_id: chatId,
-        sender_id: userId,
-        content,
-        media_url: mediaUrl,
-        media_type: mediaType,
-        media_duration: mediaDuration,
-        status: "sent",
-        reply_to_id: replyToId ?? null,
-        shared_post_id: sharedPostId ?? null,
-      })
-      .select()
-      .single();
+    const baseInsert = {
+      conversation_id: chatId,
+      sender_id: userId,
+      content,
+      media_url: mediaUrl,
+      media_type: mediaType,
+      media_duration: mediaDuration,
+      status: "sent",
+      reply_to_id: replyToId ?? null,
+      shared_post_id: sharedPostId ?? null,
+    };
+
+    const extendedInsert = {
+      ...baseInsert,
+      forwarded_from_id: forwardedFromId ?? null,
+      file_name: fileName,
+      file_size: fileSize,
+      ppv_price_coins: Math.max(0, Number(ppvPriceCoins || 0)),
+      is_call_log: Boolean(isCallLog),
+      call_meta: callMeta,
+    };
+
+    let { data, error } = await supabase.from("messages").insert(extendedInsert).select().single();
+    if (error && /column|does not exist|schema cache/i.test(error.message || "")) {
+      ({ data, error } = await supabase.from("messages").insert(baseInsert).select().single());
+    }
     if (error) throw error;
     await supabase.from("conversations").update({ updated_at: new Date().toISOString() }).eq("id", chatId);
 
@@ -2268,9 +2499,19 @@ export const supabaseApi = {
     let storagePath = null;
     let muxAssetId = null;
     let muxPlaybackId = null;
+    let mediaUrls = [];
 
-    if (file) {
-      const processed = await processImageUpload(file, userId);
+    if (Array.isArray(payload.carouselFiles) && payload.carouselFiles.length > 0) {
+      for (const cf of payload.carouselFiles) {
+        const uploaded = await uploadMediaFile(cf, userId);
+        mediaUrls.push(uploaded.publicUrl);
+        if (!mediaUrl) {
+          mediaUrl = uploaded.publicUrl;
+          storagePath = uploaded.path;
+        }
+      }
+    } else if (file) {
+      const processed = await processMediaUpload(file, userId);
       mediaUrl = processed.mediaUrl;
       storagePath = processed.storagePath;
       muxAssetId = processed.muxAssetId;
@@ -2278,36 +2519,63 @@ export const supabaseApi = {
     }
 
     const supabase = getDataClient();
-    const { data, error } = await supabase
+    const isScheduled = Boolean(payload.scheduledAt && new Date(payload.scheduledAt).getTime() > Date.now());
+    const baseRow = {
+      user_id: userId,
+      title: payload.title,
+      description: payload.description,
+      category: payload.category,
+      visibility: payload.visibility,
+      status: isScheduled ? "scheduled" : "draft",
+      storage_path: storagePath,
+      media_url: mediaUrl,
+      mux_asset_id: muxAssetId,
+      mux_playback_id: muxPlaybackId,
+      sound_id: payload.audio && payload.audio !== "original" ? payload.audio : null,
+      location_tag: payload.locationTag?.trim() || null,
+      co_author_username: payload.coAuthorUsername?.trim()?.replace(/^@/, "") || null,
+      poll_options:
+        Array.isArray(payload.pollOptions) && payload.pollOptions.filter(Boolean).length >= 2
+          ? payload.pollOptions.filter(Boolean).slice(0, 4)
+          : null,
+    };
+    const extendedRow = {
+      ...baseRow,
+      subscribers_only: Boolean(payload.subscribersOnly),
+      filter: payload.filter && payload.filter !== "none" ? payload.filter : null,
+      captions: Array.isArray(payload.captions) && payload.captions.length ? payload.captions : null,
+      media_urls: mediaUrls,
+      cover_url: payload.coverUrl || null,
+      trim_start: payload.trimStart ?? null,
+      trim_end: payload.trimEnd ?? null,
+      scheduled_at: payload.scheduledAt || null,
+      remix_of: payload.remixOf || null,
+      remix_type: payload.remixType || null,
+      ppv_price_coins: Math.max(0, Number(payload.ppvPriceCoins || 0)),
+      co_author_status: payload.coAuthorUsername ? "pending" : "accepted",
+    };
+
+    let { data, error } = await supabase
       .from("uploads")
-      .insert({
-        user_id: userId,
-        title: payload.title,
-        description: payload.description,
-        category: payload.category,
-        visibility: payload.visibility,
-        status: "draft",
-        storage_path: storagePath,
-        media_url: mediaUrl,
-        mux_asset_id: muxAssetId,
-        mux_playback_id: muxPlaybackId,
-        sound_id: payload.audio && payload.audio !== "original" ? payload.audio : null,
-        location_tag: payload.locationTag?.trim() || null,
-        co_author_username: payload.coAuthorUsername?.trim()?.replace(/^@/, "") || null,
-        poll_options:
-          Array.isArray(payload.pollOptions) && payload.pollOptions.filter(Boolean).length >= 2
-            ? payload.pollOptions.filter(Boolean).slice(0, 4)
-            : null,
-      })
+      .insert(extendedRow)
       .select()
       .single();
+
+    if (error && /column|does not exist|schema cache/i.test(error.message || "")) {
+      ({ data, error } = await supabase
+        .from("uploads")
+        .insert(baseRow)
+        .select()
+        .single());
+    }
+
     if (error) throw new Error(error.message || "Failed to save upload");
     if (!data?.id) {
       throw new Error(
         "Upload saved without an id. Check Neon API (/api/platform/neon-rest) is reachable on this origin."
       );
     }
-    return { id: data.id, ...payload, media_url: mediaUrl };
+    return { id: data.id, ...payload, media_url: mediaUrl, media_urls: mediaUrls };
   },
 
   async getUploads() {
@@ -2527,7 +2795,7 @@ export const supabaseApi = {
     return true;
   },
 
-  async createPostFromUpload(uploadId) {
+  async createPostFromUpload(uploadId, options = {}) {
     const userId = await getUserId();
     const supabase = getDataClient();
     const { data: upload } = await supabase.from("uploads").select("*").eq("id", uploadId).single();
@@ -2543,22 +2811,39 @@ export const supabaseApi = {
       coAuthorId = coAuthor?.id ?? null;
     }
 
-    const { data, error } = await supabase
-      .from("posts")
-      .insert({
-        user_id: userId,
-        caption: upload.description || upload.title,
-        media_url: upload.media_url,
-        media_type: inferMediaType(upload.media_url, upload.mux_playback_id),
-        category: (upload.category ?? "general").toLowerCase(),
-        mux_asset_id: upload.mux_asset_id,
-        mux_playback_id: upload.mux_playback_id,
-        sound_id: upload.sound_id ?? null,
-        location_tag: upload.location_tag ?? null,
-        co_author_id: coAuthorId,
-      })
-      .select()
-      .single();
+    const basePost = {
+      user_id: userId,
+      caption: upload.description || upload.title,
+      media_url: upload.media_url,
+      media_type:
+        Array.isArray(upload.media_urls) && upload.media_urls.length > 1
+          ? "carousel"
+          : inferMediaType(upload.media_url, upload.mux_playback_id),
+      category: (upload.category ?? "general").toLowerCase(),
+      mux_asset_id: upload.mux_asset_id,
+      mux_playback_id: upload.mux_playback_id,
+      sound_id: upload.sound_id ?? null,
+      location_tag: upload.location_tag ?? null,
+      co_author_id: coAuthorId,
+      subscribers_only: Boolean(options.subscribersOnly ?? upload.subscribers_only),
+    };
+    const extendedPost = {
+      ...basePost,
+      media_urls: Array.isArray(upload.media_urls) ? upload.media_urls : [],
+      cover_url: upload.cover_url ?? null,
+      trim_start: upload.trim_start ?? null,
+      trim_end: upload.trim_end ?? null,
+      scheduled_at: options.scheduledAt ?? upload.scheduled_at ?? null,
+      remix_of: upload.remix_of ?? null,
+      remix_type: upload.remix_type ?? null,
+      ppv_price_coins: Number(upload.ppv_price_coins ?? 0),
+      co_author_status: coAuthorId ? "pending" : "accepted",
+    };
+
+    let { data, error } = await supabase.from("posts").insert(extendedPost).select().single();
+    if (error && /column|does not exist|schema cache/i.test(error.message || "")) {
+      ({ data, error } = await supabase.from("posts").insert(basePost).select().single());
+    }
     if (error) throw error;
 
     const pollOptions = upload.poll_options;
@@ -2574,7 +2859,7 @@ export const supabaseApi = {
     await notifyMentionedUsers(caption, { postId: data.id, actorId: userId });
     if (coAuthorId && coAuthorId !== userId) {
       const actorName = await getActorDisplayName(userId);
-      await notifyUser(coAuthorId, "mention", `${actorName} tagged you as co-creator on a post`, {
+      await notifyUser(coAuthorId, "mention", `${actorName} invited you to collaborate as co-author`, {
         postId: data.id,
       });
     }
@@ -3155,19 +3440,108 @@ export const supabaseApi = {
       .order("created_at", { ascending: false })
       .limit(100);
     if (error) throw error;
-    return (data ?? []).map((row) => ({
-      id: row.id,
-      targetType: row.target_type,
-      targetId: row.target_id,
-      reason: row.reason,
-      details: row.details,
-      status: row.status,
-      createdAt: row.created_at,
-      reporterName: row.reporter?.display_name ?? row.reporter?.username ?? "User",
-      reporterUsername: row.reporter?.username ?? null,
-      resolutionNote: row.resolution_note,
-      actionTaken: row.action_taken,
-    }));
+    const rows = data ?? [];
+
+    // Batch-fetch target previews so moderators can inspect reported content inline
+    const postIds = [...new Set(rows.filter((r) => r.target_type === "post" && r.target_id).map((r) => r.target_id))];
+    const commentIds = [...new Set(rows.filter((r) => r.target_type === "comment" && r.target_id).map((r) => r.target_id))];
+    const profileIds = [...new Set(rows.filter((r) => (r.target_type === "user" || r.target_type === "profile") && r.target_id).map((r) => r.target_id))];
+
+    const postMap = new Map();
+    const commentMap = new Map();
+    const profileMap = new Map();
+
+    await Promise.all([
+      postIds.length
+        ? supabase
+            .from("posts")
+            .select("id, caption, media_url, media_type, is_hidden, user_id, author:user_id (username, display_name, avatar_url)")
+            .in("id", postIds)
+            .then(({ data: posts }) => {
+              for (const p of posts ?? []) {
+                postMap.set(p.id, {
+                  kind: "post",
+                  id: p.id,
+                  caption: p.caption || "",
+                  mediaUrl: p.media_url || null,
+                  mediaType: p.media_type || "image",
+                  isHidden: Boolean(p.is_hidden),
+                  authorId: p.user_id,
+                  authorName: p.author?.display_name || p.author?.username || "Creator",
+                  authorUsername: p.author?.username || null,
+                  authorAvatar: p.author?.avatar_url || null,
+                });
+              }
+            })
+            .catch(() => {})
+        : Promise.resolve(),
+      commentIds.length
+        ? supabase
+            .from("comments")
+            .select("id, text, post_id, is_hidden, user_id, author:user_id (username, display_name, avatar_url)")
+            .in("id", commentIds)
+            .then(({ data: comments }) => {
+              for (const c of comments ?? []) {
+                commentMap.set(c.id, {
+                  kind: "comment",
+                  id: c.id,
+                  postId: c.post_id,
+                  body: c.text || "",
+                  isHidden: Boolean(c.is_hidden),
+                  authorId: c.user_id,
+                  authorName: c.author?.display_name || c.author?.username || "User",
+                  authorUsername: c.author?.username || null,
+                  authorAvatar: c.author?.avatar_url || null,
+                });
+              }
+            })
+            .catch(() => {})
+        : Promise.resolve(),
+      profileIds.length
+        ? supabase
+            .from("profiles")
+            .select("id, username, display_name, bio, avatar_url, warning_count, suspended_at, is_verified")
+            .in("id", profileIds)
+            .then(({ data: profiles }) => {
+              for (const u of profiles ?? []) {
+                profileMap.set(u.id, {
+                  kind: "profile",
+                  id: u.id,
+                  username: u.username || "user",
+                  displayName: u.display_name || u.username || "User",
+                  bio: u.bio || "",
+                  avatarUrl: u.avatar_url || null,
+                  warningCount: Number(u.warning_count || 0),
+                  suspendedAt: u.suspended_at || null,
+                  isVerified: Boolean(u.is_verified),
+                });
+              }
+            })
+            .catch(() => {})
+        : Promise.resolve(),
+    ]);
+
+    return rows.map((row) => {
+      let targetPreview = null;
+      if (row.target_type === "post") targetPreview = postMap.get(row.target_id) ?? null;
+      else if (row.target_type === "comment") targetPreview = commentMap.get(row.target_id) ?? null;
+      else if (row.target_type === "user" || row.target_type === "profile") targetPreview = profileMap.get(row.target_id) ?? null;
+
+      return {
+        id: row.id,
+        targetType: row.target_type,
+        targetId: row.target_id,
+        targetPreview,
+        reason: row.reason,
+        details: row.details,
+        status: row.status,
+        createdAt: row.created_at,
+        reporterName: row.reporter?.display_name ?? row.reporter?.username ?? "User",
+        reporterUsername: row.reporter?.username ?? null,
+        resolutionNote: row.resolution_note,
+        actionTaken: row.action_taken,
+      };
+    });
   },
 
   async reviewReport(reportId, { status, resolutionNote, actionTaken }) {
@@ -3205,6 +3579,8 @@ export const supabaseApi = {
     }));
   },
 };
+
+Object.assign(supabaseApi, createSection2SupabaseMethods({ getUserId }));
 
 function formatRelative(iso) {
   if (!iso) return "";

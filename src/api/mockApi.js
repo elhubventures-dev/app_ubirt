@@ -9,9 +9,10 @@ import {
   mockUploads,
 } from "@/api/mockData";
 
-import { validateImageFile } from "@/lib/uploadPolicy";
+import { validateMediaFile } from "@/lib/uploadPolicy";
 import { calculateGiftSplit } from "@/lib/giftSplit";
 import { SIGNUP_BONUS_COINS } from "@/lib/wallet";
+import { createSection2MockMethods } from "@/api/section2MockMethods";
 
 const wait = (ms = 150) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -40,6 +41,88 @@ let mockPlatformBalance = SIGNUP_BONUS_COINS;
 let mockGiftBalance = 0;
 let mockReceiverGiftBalances = {};
 let notifications = structuredClone(mockNotifications);
+let hiddenPostIds = new Set();
+
+function buildDefaultModerationReports() {
+  const firstPost = mockFeedPosts[0];
+  return [
+    {
+      id: "rep-demo-post-1",
+      targetType: "post",
+      targetId: firstPost?.id || "post-1",
+      targetPreview: {
+        kind: "post",
+        id: firstPost?.id || "post-1",
+        caption: firstPost?.caption || "Behind-the-scenes lighting breakdown for creators",
+        mediaUrl: firstPost?.thumbnail || firstPost?.image || firstPost?.mediaUrl || null,
+        mediaType: firstPost?.mediaType || "image",
+        isHidden: false,
+        authorId: "creator-maya",
+        authorName: firstPost?.author || "Maya Lin",
+        authorUsername: firstPost?.username || firstPost?.handle?.replace("@", "") || "mayalin",
+        authorAvatar: firstPost?.avatar || null,
+      },
+      reason: "Misleading promotional claim",
+      details: "Reported as undisclosed sponsored product placement.",
+      status: "pending",
+      createdAt: new Date(Date.now() - 2 * 3600000).toISOString(),
+      reporterName: "Kofi Mensah",
+      reporterUsername: "devkofi",
+      resolutionNote: null,
+      actionTaken: null,
+    },
+    {
+      id: "rep-demo-comment-1",
+      targetType: "comment",
+      targetId: "comment-demo-42",
+      targetPreview: {
+        kind: "comment",
+        id: "comment-demo-42",
+        postId: firstPost?.id || "post-1",
+        body: "DM me on external telegram for guaranteed 10x crypto returns right now!!!",
+        isHidden: false,
+        authorId: "user-spam-01",
+        authorName: "FastPromoBot",
+        authorUsername: "fastpromobot",
+        authorAvatar: null,
+      },
+      reason: "Spam or scam link",
+      details: "Repeatedly posting off-platform financial solicitation in comment threads.",
+      status: "pending",
+      createdAt: new Date(Date.now() - 4 * 3600000).toISOString(),
+      reporterName: "Maya Lin",
+      reporterUsername: "mayalin",
+      resolutionNote: null,
+      actionTaken: null,
+    },
+    {
+      id: "rep-demo-profile-1",
+      targetType: "user",
+      targetId: "user-impersonator-9",
+      targetPreview: {
+        kind: "profile",
+        id: "user-impersonator-9",
+        username: "ubirt_official_giveaway",
+        displayName: "UBIRT Official Giveaway",
+        bio: "Send 500 coins to double your balance instantly. Verified staff account.",
+        avatarUrl: null,
+        warningCount: 1,
+        suspendedAt: null,
+        isVerified: false,
+      },
+      reason: "Impersonation & account fraud",
+      details: "Impersonating platform staff to solicit coins from new users.",
+      status: "pending",
+      createdAt: new Date(Date.now() - 7 * 3600000).toISOString(),
+      reporterName: "Alex Rivera",
+      reporterUsername: "alexdemo",
+      resolutionNote: null,
+      actionTaken: null,
+    },
+  ];
+}
+
+let moderationReports = buildDefaultModerationReports();
 
 const storageKey = "ubirt.mock.state.v1";
 
@@ -68,6 +151,8 @@ function hydrateState() {
     mockPlatformBalance = parsed.mockPlatformBalance ?? parsed.mockWalletBalance ?? mockPlatformBalance;
     mockGiftBalance = parsed.mockGiftBalance ?? mockGiftBalance;
     mockReceiverGiftBalances = parsed.mockReceiverGiftBalances ?? parsed.mockReceiverBalances ?? mockReceiverGiftBalances;
+    hiddenPostIds = new Set(parsed.hiddenPostIds ?? []);
+    moderationReports = Array.isArray(parsed.moderationReports) ? parsed.moderationReports : moderationReports;
   } catch {
     window.localStorage.removeItem(storageKey);
   }
@@ -93,6 +178,8 @@ function persistState() {
       mockGiftBalance,
       mockReceiverGiftBalances,
       hiddenMessageIds: [...hiddenMessageIds],
+      hiddenPostIds: [...hiddenPostIds],
+      moderationReports,
     })
   );
 }
@@ -102,10 +189,15 @@ hydrateState();
 export const mockApi = {
   async getFeed(feedType = "foryou") {
     await wait();
+    const visible = feedPosts.filter(
+      (p) =>
+        !hiddenPostIds.has(p.id) &&
+        (!p.scheduledAt || new Date(p.scheduledAt).getTime() <= Date.now())
+    );
     if (feedType === "following") {
-       return feedPosts.filter(post => follows.includes(post.author.toLowerCase()));
+      return visible.filter((post) => follows.includes(post.author.toLowerCase()));
     }
-    return feedPosts;
+    return this.rankPostsForUser(visible);
   },
   async getFeedPost(postId) {
     await wait();
@@ -115,9 +207,15 @@ export const mockApi = {
   },
   async toggleLike(postId) {
     await wait();
-    feedPosts = feedPosts.map((post) =>
-      post.id === postId ? { ...post, likes: post.likes + 1 } : post
-    );
+    feedPosts = feedPosts.map((post) => {
+      if (post.id !== postId) return post;
+      const nextLiked = !post.liked;
+      return {
+        ...post,
+        liked: nextLiked,
+        likes: Math.max(0, (post.likes ?? 0) + (nextLiked ? 1 : -1)),
+      };
+    });
     persistState();
     return feedPosts.find((post) => post.id === postId);
   },
@@ -354,16 +452,78 @@ export const mockApi = {
     };
   },
   async getCreatorAnalytics(days = 28) {
-    await wait(500);
+    await wait(300);
     const scale = days / 28;
+    const fmt = (offsetDays) => {
+      const d = new Date();
+      d.setDate(d.getDate() - offsetDays);
+      return d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+    };
+    const chartBuckets = days <= 7 ? 7 : 10;
+    const rawValues = [320, 480, 290, 610, 440, 790, 920, 680, 850, 1040]
+      .slice(0, chartBuckets)
+      .map((v) => Math.max(10, Math.round(v * scale)));
+    const maxVal = Math.max(...rawValues, 1);
+    const chartLabels = rawValues.map((_, idx) => {
+      const offset = Math.round(((chartBuckets - 1 - idx) / Math.max(chartBuckets - 1, 1)) * (days - 1));
+      return fmt(offset);
+    });
+    const topPosts = [...feedPosts]
+      .sort((a, b) => (b.views ?? b.likes * 12) - (a.views ?? a.likes * 12))
+      .slice(0, 5)
+      .map((p) => ({
+        id: p.id,
+        caption: p.caption || "Untitled post",
+        media_url: p.media_url,
+        views: p.views ?? Math.max(120, (p.likes ?? 0) * 14),
+        likes: p.likes ?? 0,
+        comments: p.comments ?? 0,
+        subscribersOnly: Boolean(p.subscribersOnly),
+      }));
+
     return {
       followers: Math.round(12400 * scale),
-      views: Math.round(842000 * scale),
+      views: Math.round(84200 * scale),
       completionRate: 78,
-      earnings: 5400,
-      chartData: [30, 45, 25, 60, 40, 75, 90].map((v) => Math.round(v * scale)),
-      growthPct: 12,
+      earnings: Math.round(5400 * scale),
+      chartData: rawValues.map((v) => Math.max(10, Math.round((v / maxVal) * 100))),
+      chartValues: rawValues,
+      chartLabels,
+      dateRange: {
+        startLabel: fmt(days - 1),
+        midLabel: fmt(Math.floor((days - 1) / 2)),
+        endLabel: fmt(0),
+      },
+      growthPct: days <= 7 ? 8 : days >= 90 ? 24 : 12,
+      topPosts,
+      demographics: {
+        topLocations: [
+          { label: "Lagos, Nigeria", count: 4820, pct: 39 },
+          { label: "London, UK", count: 2730, pct: 22 },
+          { label: "New York, USA", count: 2110, pct: 17 },
+          { label: "Accra, Ghana", count: 1490, pct: 12 },
+        ],
+        engagement: {
+          likes: Math.round(6420 * scale),
+          comments: Math.round(980 * scale),
+          bookmarks: Math.round(1340 * scale),
+          profileViews: Math.round(3210 * scale),
+          activeSubscribers: 42,
+        },
+      },
     };
+  },
+  async getSavedPosts() {
+    await wait(120);
+    return feedPosts.filter((p) => p.bookmarked);
+  },
+  async getLikedPosts() {
+    await wait(120);
+    return feedPosts.filter((p) => p.liked);
+  },
+  async getRepostedPosts() {
+    await wait(120);
+    return feedPosts.filter((p) => Boolean(p.repostOf));
   },
   async search(query) {
     await wait();
@@ -574,13 +734,36 @@ export const mockApi = {
   async sendMessage(chatId, text, attachment, options = {}) {
     await wait();
     const isVoice = attachment?.type === "audio";
+    const isMediaAttachment = attachment && ["image", "video", "file"].includes(attachment.type);
+    const mediaUrl = isVoice
+      ? URL.createObjectURL(attachment.file)
+      : isMediaAttachment
+        ? attachment.existingUrl || (attachment.file ? URL.createObjectURL(attachment.file) : null)
+        : null;
+    const mediaType = isVoice ? "audio" : isMediaAttachment ? attachment.type : null;
+    const ppvPriceCoins = Math.max(0, Number(options.ppvPriceCoins || 0));
+
+    const fallbackLabel = options.sharedPostId
+      ? "Shared a post"
+      : isVoice
+        ? "Voice message"
+        : mediaType === "image"
+          ? "Photo"
+          : mediaType === "video"
+            ? "Video"
+            : mediaType === "file"
+              ? attachment.fileName || attachment.file?.name || "Attachment"
+              : "";
+
     const message = {
       id: `m-${Date.now()}`,
       role: "me",
-      text: options.sharedPostId ? "Shared a post" : isVoice ? "Voice message" : text,
+      text: text || fallbackLabel,
       status: "sent",
-      mediaUrl: isVoice ? URL.createObjectURL(attachment.file) : null,
-      mediaType: isVoice ? "audio" : null,
+      mediaUrl,
+      mediaType,
+      fileName: attachment?.fileName || attachment?.file?.name || null,
+      fileSize: attachment?.fileSize || attachment?.file?.size || null,
       mediaDuration:
         isVoice && attachment.durationMs > 0
           ? Math.max(1, Math.round(attachment.durationMs / 100) / 10)
@@ -589,6 +772,12 @@ export const mockApi = {
       replyTo: null,
       sharedPostId: options.sharedPostId ?? null,
       sharedPost: options.sharedPostId ? { id: options.sharedPostId, caption: "Shared post" } : null,
+      forwardedFromId: options.forwardedFromId ?? null,
+      ppvPriceCoins,
+      ppvUnlocked: ppvPriceCoins <= 0,
+      isCallLog: Boolean(options.isCallLog),
+      callMeta: options.callMeta ?? null,
+      editedAt: null,
       reactions: [],
       createdAt: new Date().toISOString(),
     };
@@ -596,13 +785,12 @@ export const mockApi = {
       ...messagesByChat,
       [chatId]: [...(messagesByChat[chatId] ?? []), message],
     };
-    typingByChat = { ...typingByChat, [chatId]: true };
     const now = new Date().toISOString();
     conversations = conversations.map((c) =>
       c.id === chatId
         ? {
             ...c,
-            lastMessage: isVoice ? "Voice message" : text,
+            lastMessage: message.text,
             updatedAt: "now",
             sortAt: now,
             unread: 0,
@@ -610,34 +798,38 @@ export const mockApi = {
         : c
     );
     persistState();
-    window.setTimeout(() => {
-      messagesByChat = {
-        ...messagesByChat,
-        [chatId]: (messagesByChat[chatId] ?? []).map((msg) =>
-          msg.id === message.id ? { ...msg, status: "delivered" } : msg
-        ),
-      };
-      persistState();
-    }, 900);
-    window.setTimeout(() => {
-      const reply = {
-        id: `r-${Date.now()}`,
-        role: "other",
-        text: "Nice one. I will review and circle back.",
-      };
-      messagesByChat = {
-        ...messagesByChat,
-        [chatId]: [...(messagesByChat[chatId] ?? []), reply],
-      };
-      typingByChat = { ...typingByChat, [chatId]: false };
-      const replyAt = new Date().toISOString();
-      conversations = conversations.map((c) =>
-        c.id === chatId
-          ? { ...c, lastMessage: reply.text, updatedAt: "now", sortAt: replyAt, unread: (c.unread ?? 0) + 1 }
-          : c
-      );
-      persistState();
-    }, 1500);
+    if (!options.isCallLog) {
+      typingByChat = { ...typingByChat, [chatId]: true };
+      globalThis.setTimeout(() => {
+        messagesByChat = {
+          ...messagesByChat,
+          [chatId]: (messagesByChat[chatId] ?? []).map((msg) =>
+            msg.id === message.id ? { ...msg, status: "delivered" } : msg
+          ),
+        };
+        persistState();
+      }, 900);
+      globalThis.setTimeout(() => {
+        const reply = {
+          id: `r-${Date.now()}`,
+          role: "other",
+          text: "Nice one. I will review and circle back.",
+          createdAt: new Date().toISOString(),
+        };
+        messagesByChat = {
+          ...messagesByChat,
+          [chatId]: [...(messagesByChat[chatId] ?? []), reply],
+        };
+        typingByChat = { ...typingByChat, [chatId]: false };
+        const replyAt = new Date().toISOString();
+        conversations = conversations.map((c) =>
+          c.id === chatId
+            ? { ...c, lastMessage: reply.text, updatedAt: "now", sortAt: replyAt, unread: (c.unread ?? 0) + 1 }
+            : c
+        );
+        persistState();
+      }, 1500);
+    }
     return message;
   },
   async getAiMessages() {
@@ -708,6 +900,7 @@ export const mockApi = {
   },
 
   async getAchievements() {
+    const claimedToday = this.getClaimedQuestIdsToday();
     return {
       xp: 2450,
       level: 12,
@@ -715,21 +908,49 @@ export const mockApi = {
       xpProgress: 68,
       badges: ["1", "2", "3"],
       quests: [
-        { id: "upload", title: "Publish a Post", progress: 1, total: 1, reward: 100, completed: true },
-        { id: "comments", title: "Leave 3 Comments", progress: 1, total: 3, reward: 30, completed: false },
-        { id: "views", title: "Reach 1,000 Views", progress: 450, total: 1000, reward: 50, completed: false },
+        { id: "upload", title: "Publish a Post", progress: 1, total: 1, reward: 100, coinReward: 25, completed: true, claimed: claimedToday.includes("upload") },
+        { id: "comments", title: "Leave 3 Comments", progress: 3, total: 3, reward: 30, coinReward: 15, completed: true, claimed: claimedToday.includes("comments") },
+        { id: "views", title: "Reach 1,000 Views", progress: 450, total: 1000, reward: 50, coinReward: 30, completed: false, claimed: claimedToday.includes("views") },
       ],
     };
   },
   async saveUpload(payload, file = null) {
     await wait();
-    if (file) validateImageFile(file);
-    creatorStats = { ...creatorStats, views: creatorStats.views + 140 };
     let mediaUrl = null;
-    if (file) {
+    let mediaType = "image";
+    let mediaUrls = [];
+
+    if (Array.isArray(payload.carouselFiles) && payload.carouselFiles.length > 0) {
+      mediaUrls = payload.carouselFiles.map((f) => {
+        validateMediaFile(f);
+        return URL.createObjectURL(f);
+      });
+      mediaUrl = mediaUrls[0];
+      mediaType = "carousel";
+    } else if (file) {
+      mediaType = validateMediaFile(file);
       mediaUrl = URL.createObjectURL(file);
     }
-    const upload = { id: `upload-${Date.now()}`, status: "draft", media_url: mediaUrl, media_type: "image", ...payload };
+
+    creatorStats = { ...creatorStats, views: creatorStats.views + 140 };
+    const isScheduled = Boolean(payload.scheduledAt && new Date(payload.scheduledAt).getTime() > Date.now());
+    const upload = {
+      id: `upload-${Date.now()}`,
+      status: isScheduled ? "scheduled" : "draft",
+      media_url: mediaUrl,
+      media_type: mediaType,
+      media_urls: mediaUrls,
+      cover_url: payload.coverUrl ?? null,
+      trim_start: payload.trimStart ?? null,
+      trim_end: payload.trimEnd ?? null,
+      scheduled_at: payload.scheduledAt ?? null,
+      remix_of: payload.remixOf ?? null,
+      remix_type: payload.remixType ?? null,
+      remixSource: payload.remixSource ?? null,
+      ppv_price_coins: Number(payload.ppvPriceCoins || 0),
+      co_author_status: payload.coAuthorUsername ? "pending" : "accepted",
+      ...payload,
+    };
     uploads = [upload, ...uploads];
     persistState();
     return upload;
@@ -763,31 +984,56 @@ export const mockApi = {
     persistState();
     return true;
   },
-  async publishUpload(uploadId) {
+  async publishUpload(uploadId, options = {}) {
     await wait();
     const upload = uploads.find((u) => u.id === uploadId);
     if (!upload) return null;
-    
+
+    const subscribersOnly = Boolean(options.subscribersOnly ?? upload.subscribersOnly);
+    const scheduledAt = options.scheduledAt ?? upload.scheduledAt ?? upload.scheduled_at ?? null;
+    const isScheduledFuture = Boolean(scheduledAt && new Date(scheduledAt).getTime() > Date.now());
+    const nextStatus = isScheduledFuture ? "scheduled" : "published";
+
     uploads = uploads.map((u) =>
-      u.id === uploadId ? { ...u, status: "published" } : u
+      u.id === uploadId ? { ...u, status: nextStatus, subscribersOnly, scheduledAt } : u
     );
-    
+
     const newPost = {
       id: `post-${Date.now()}`,
       author: "You",
-      handle: "@you",
+      username: "alexdemo",
+      handle: "@alexdemo",
       caption: upload.description || upload.title,
       tags: upload.category ? [`#${upload.category}`] : [],
       likes: 0,
       comments: 0,
+      views: 0,
+      liked: false,
       bookmarked: false,
       media_url: upload.media_url,
+      media_urls: upload.media_urls ?? [],
       media_type: upload.media_type,
+      coverUrl: upload.coverUrl ?? upload.cover_url ?? null,
+      trimStart: upload.trimStart ?? upload.trim_start ?? null,
+      trimEnd: upload.trimEnd ?? upload.trim_end ?? null,
+      scheduledAt,
+      remixOf: upload.remixOf ?? upload.remix_of ?? null,
+      remixType: upload.remixType ?? upload.remix_type ?? null,
+      remixSource: upload.remixSource ?? null,
+      ppvPriceCoins: Number(upload.ppvPriceCoins ?? upload.ppv_price_coins ?? 0),
+      soundId: upload.audio && upload.audio !== "original" ? upload.audio : null,
+      locationTag: upload.locationTag || null,
+      coAuthorUsername: upload.coAuthorUsername?.replace(/^@/, "") || null,
+      coAuthorStatus: upload.coAuthorUsername ? "pending" : "accepted",
+      subscribersOnly,
+      filter: upload.filter ?? "none",
+      captions: upload.captions ?? [],
+      createdAt: new Date().toISOString(),
     };
     feedPosts = [newPost, ...feedPosts];
-    
+
     persistState();
-    return { ...upload, status: "published" };
+    return { ...upload, status: nextStatus, subscribersOnly, scheduledAt };
   },
   async getNotifications() {
     await wait();
@@ -1017,15 +1263,19 @@ export const mockApi = {
     return null;
   },
 
-  async getCreatorEarnings() {
+  async getCreatorEarnings(days = 28) {
     await wait();
+    const scale = days / 28;
+    const gifts = Math.round(80 * scale);
+    const tips = Math.round(30 * scale);
+    const subscriptions = Math.round(10 * scale);
     return {
-      giftCoins: 120,
+      giftCoins: gifts + tips + subscriptions,
       referralCode: "creator",
-      totals: { gifts: 80, tips: 30, subscriptions: 10, all: 120 },
-      topGifters: [{ id: "u1", name: "Fan One", total: 50 }],
+      totals: { gifts, tips, subscriptions, all: gifts + tips + subscriptions },
+      topGifters: [{ id: "u1", name: "Fan One", total: Math.max(10, Math.round(50 * scale)) }],
       conversions: [],
-      linkClicks: 12,
+      linkClicks: Math.max(1, Math.round(12 * scale)),
       recentTips: [],
       chartData: [20, 40, 30, 60, 45, 80, 55],
     };
@@ -1033,17 +1283,26 @@ export const mockApi = {
 
   async getCreatorMonetizationSettings() {
     await wait();
+    const callCfg = this.getPaidCallConfig();
     return {
       subscriptionPrice: 200,
       subscriptionDescription: "Exclusive posts and early access",
       tipMinCoins: 10,
       paidDmPrice: 50,
+      paidCallPriceCoins: callCfg.paidCallPriceCoins,
+      paidCallRatePerMin: callCfg.paidCallRatePerMin,
       referralCode: "creator",
     };
   },
 
-  async updateCreatorMonetization() {
+  async updateCreatorMonetization(payload = {}) {
     await wait();
+    if (payload.paidCallPriceCoins !== undefined || payload.paidCallRatePerMin !== undefined) {
+      this.setPaidCallConfig({
+        paidCallPriceCoins: Number(payload.paidCallPriceCoins || 0),
+        paidCallRatePerMin: Number(payload.paidCallRatePerMin || 0),
+      });
+    }
     return true;
   },
 
@@ -1135,16 +1394,44 @@ export const mockApi = {
 
   async getIsAdmin() {
     await wait();
-    return false;
+    return true;
   },
 
   async getModerationQueue(status = "pending") {
     await wait();
-    return [];
+    return moderationReports.filter((r) => (status === "all" ? true : r.status === status));
   },
 
-  async reviewReport() {
+  async reviewReport(reportId, { status = "reviewed", resolutionNote = null, actionTaken = "none" } = {}) {
     await wait();
+    const allowedActions = ["none", "warned", "content_hidden", "user_suspended", "dismissed"];
+    const normalizedAction = allowedActions.includes(actionTaken) ? actionTaken : "none";
+    const now = new Date().toISOString();
+
+    moderationReports = moderationReports.map((r) => {
+      if (r.id !== reportId) return r;
+      let nextPreview = r.targetPreview ? { ...r.targetPreview } : null;
+      if (normalizedAction === "content_hidden") {
+        if (r.targetType === "post" && r.targetId) {
+          hiddenPostIds.add(r.targetId);
+        }
+        if (nextPreview) nextPreview.isHidden = true;
+      } else if (normalizedAction === "warned" && nextPreview?.kind === "profile") {
+        nextPreview.warningCount = Number(nextPreview.warningCount || 0) + 1;
+      } else if (normalizedAction === "user_suspended" && nextPreview?.kind === "profile") {
+        nextPreview.suspendedAt = now;
+      }
+      return {
+        ...r,
+        status,
+        resolutionNote: resolutionNote || null,
+        actionTaken: normalizedAction,
+        reviewedAt: now,
+        targetPreview: nextPreview,
+      };
+    });
+
+    persistState();
     return true;
   },
 
@@ -1153,3 +1440,37 @@ export const mockApi = {
     return [];
   },
 };
+
+Object.assign(
+  mockApi,
+  createSection2MockMethods({
+    getFollows: () => follows,
+    getConversations: () => conversations,
+    sendMessage: (...args) => mockApi.sendMessage(...args),
+    updateChatMessage: (chatId, messageId, updater) => {
+      const list = messagesByChat[chatId] ?? [];
+      let updated = null;
+      messagesByChat = {
+        ...messagesByChat,
+        [chatId]: list.map((m) => {
+          if (m.id !== messageId) return m;
+          updated = updater(m);
+          return updated;
+        }),
+      };
+      persistState();
+      return updated;
+    },
+    deductCoins: (amount) => {
+      if (mockPlatformBalance < amount) {
+        throw new Error(`Insufficient coins (need ${amount}, have ${mockPlatformBalance}).`);
+      }
+      mockPlatformBalance -= amount;
+      persistState();
+    },
+    creditCoins: (amount) => {
+      mockPlatformBalance += amount;
+      persistState();
+    },
+  })
+);

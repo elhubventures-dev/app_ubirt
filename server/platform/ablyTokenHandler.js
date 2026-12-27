@@ -34,6 +34,7 @@ export default async function handler(req, res) {
         [`user:${auth.user.id}:*`]: ["subscribe", "publish", "presence"],
         [`chat:*`]: ["subscribe", "publish", "presence"],
         [`notifications:${auth.user.id}`]: ["subscribe"],
+        [`calls:${auth.user.id}`]: ["subscribe"],
       }),
     });
     return res.status(200).json(tokenRequest);

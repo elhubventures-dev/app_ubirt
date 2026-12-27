@@ -1,70 +1,72 @@
-import { getAdminSupabase } from "../payment/auth.js";
 import { deleteDailyRoom } from "../daily.js";
+import { publishCallEvents } from "../ablyPublish.js";
+import {
+  getConversationById,
+  getConversationMemberIds,
+  getDisplayNameById,
+  getOpenCallSessions,
+  isBlockedUsers,
+  updateCallSession,
+} from "./callStore.js";
 
 const RING_STALE_MS = 45_000;
 const ACTIVE_STALE_MS = 70 * 60 * 1000;
 
-export async function expireStaleCalls(admin, conversationId) {
+export async function expireStaleCalls(conversationId) {
   const now = Date.now();
   const ringCutoff = new Date(now - RING_STALE_MS).toISOString();
   const activeCutoff = new Date(now - ACTIVE_STALE_MS).toISOString();
 
-  const { data: openCalls, error } = await admin
-    .from("call_sessions")
-    .select("*")
-    .eq("conversation_id", conversationId)
-    .in("status", ["ringing", "active"]);
-  if (error) throw error;
+  const openCalls = await getOpenCallSessions(conversationId);
 
   for (const session of openCalls ?? []) {
+    const createdAt =
+      session.created_at instanceof Date ? session.created_at.toISOString() : String(session.created_at || "");
+    const startedAt =
+      session.started_at instanceof Date ? session.started_at.toISOString() : String(session.started_at || "");
+
     let finalStatus = null;
-    if (session.status === "ringing" && session.created_at < ringCutoff) {
+    if (session.status === "ringing" && createdAt < ringCutoff) {
       finalStatus = "missed";
     } else if (session.status === "active") {
-      const ref = session.started_at || session.created_at;
+      const ref = startedAt || createdAt;
       if (ref < activeCutoff) finalStatus = "ended";
     }
     if (!finalStatus) continue;
 
-    await admin
-      .from("call_sessions")
-      .update({ status: finalStatus, ended_at: new Date().toISOString() })
-      .eq("id", session.id);
+    const updated = await updateCallSession(session.id, {
+      status: finalStatus,
+      endedAt: new Date().toISOString(),
+    });
     await deleteDailyRoom(session.daily_room_name);
+    if (updated) {
+      await publishCallEvents([session.initiated_by, session.callee_id], updated);
+    }
   }
 }
 
 /** Cancel a ringing call so the same caller can retry immediately. */
-export async function cancelOutgoingRing(admin, session, userId) {
+export async function cancelOutgoingRing(session, userId) {
   if (session.status !== "ringing" || session.initiated_by !== userId) return false;
 
-  await admin
-    .from("call_sessions")
-    .update({ status: "cancelled", ended_at: new Date().toISOString() })
-    .eq("id", session.id);
+  const updated = await updateCallSession(session.id, {
+    status: "cancelled",
+    endedAt: new Date().toISOString(),
+  });
   await deleteDailyRoom(session.daily_room_name);
+  if (updated) {
+    await publishCallEvents([session.initiated_by, session.callee_id], updated);
+  }
   return true;
 }
 
 export async function getDirectConversationPeer(conversationId, userId) {
-  const admin = getAdminSupabase();
-  const { data: conv, error: convError } = await admin
-    .from("conversations")
-    .select("id, type")
-    .eq("id", conversationId)
-    .maybeSingle();
-  if (convError) throw convError;
+  const conv = await getConversationById(conversationId);
   if (!conv || conv.type !== "direct") {
     return { error: { status: 400, message: "Calls are only supported in direct messages." } };
   }
 
-  const { data: members, error: memberError } = await admin
-    .from("conversation_members")
-    .select("user_id")
-    .eq("conversation_id", conversationId);
-  if (memberError) throw memberError;
-
-  const memberIds = (members ?? []).map((m) => m.user_id);
+  const memberIds = await getConversationMemberIds(conversationId);
   if (!memberIds.includes(userId)) {
     return { error: { status: 403, message: "You are not a member of this conversation." } };
   }
@@ -78,24 +80,9 @@ export async function getDirectConversationPeer(conversationId, userId) {
 }
 
 export async function isBlockedBetween(userA, userB) {
-  const admin = getAdminSupabase();
-  const { data, error } = await admin
-    .from("blocked_users")
-    .select("blocker_id")
-    .or(
-      `and(blocker_id.eq.${userA},blocked_id.eq.${userB}),and(blocker_id.eq.${userB},blocked_id.eq.${userA})`
-    )
-    .limit(1);
-  if (error) throw error;
-  return (data ?? []).length > 0;
+  return isBlockedUsers(userA, userB);
 }
 
 export async function getProfileDisplayName(userId) {
-  const admin = getAdminSupabase();
-  const { data } = await admin
-    .from("profiles")
-    .select("display_name, username")
-    .eq("id", userId)
-    .maybeSingle();
-  return data?.display_name || data?.username || "UBIRT user";
+  return getDisplayNameById(userId);
 }

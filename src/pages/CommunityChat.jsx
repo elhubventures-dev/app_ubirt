@@ -9,8 +9,11 @@ import PageHeader from "@/components/layout/PageHeader";
 import GroupSettingsSheet from "@/components/messages/GroupSettingsSheet";
 import ChatMessageList from "@/components/messages/ChatMessageList";
 import ChatOptionsSheet from "@/components/messages/ChatOptionsSheet";
+import ForwardMessageModal from "@/components/messages/ForwardMessageModal";
 import { getChatTheme } from "@/lib/chatThemes";
+import { ALLOWED_CHAT_ACCEPT, validateChatAttachment } from "@/lib/uploadPolicy";
 import { dataProvider } from "@/api/dataProvider";
+import { useCall } from "@/context/CallContext";
 
 const QUICK_EMOJIS = ["😀", "😂", "❤️", "🔥", "👍", "🎉", "😮", "🙏", "💯", "✨"];
 
@@ -26,14 +29,22 @@ export default function CommunityChat() {
   const [showSearch, setShowSearch] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState([]);
+  const [highlightedMessageId, setHighlightedMessageId] = useState(null);
   const [replyTo, setReplyTo] = useState(null);
+  const [editingMessage, setEditingMessage] = useState(null);
+  const [forwardingMessage, setForwardingMessage] = useState(null);
+  const [pendingAttachment, setPendingAttachment] = useState(null);
   const [menuMessageId, setMenuMessageId] = useState(null);
+
   const { data: conversation, refetch: refetchConversation } = useConversation(id);
   const {
     data: messages = [],
     isLoading,
     sendMessage,
     isSending,
+    editMessage,
+    isEditing,
+    forwardMessage,
     deleteMessage,
     isDeleting,
     toggleReaction,
@@ -44,8 +55,10 @@ export default function CommunityChat() {
     updateTyping,
   } = useChatMessages(id);
   const { toast } = useToast();
+  const { placeGroupCall, isBusy: isCallBusy } = useCall();
   const theme = getChatTheme(conversation?.chatTheme);
   const scrollRef = useRef(null);
+  const fileInputRef = useRef(null);
   const typingTimeoutRef = useRef(null);
   const voiceStartRef = useRef(false);
   const voice = useVoiceRecorder();
@@ -70,8 +83,10 @@ export default function CommunityChat() {
   }, [conversation, id, navigate]);
 
   useEffect(() => {
-    if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [messages, isTyping]);
+    if (scrollRef.current && !highlightedMessageId) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [messages, isTyping, highlightedMessageId]);
 
   useEffect(() => {
     if (!showSearch || searchQuery.trim().length < 2) {
@@ -88,9 +103,22 @@ export default function CommunityChat() {
     return () => clearTimeout(timer);
   }, [searchQuery, showSearch, searchMessages]);
 
+  const jumpToMessage = (messageId) => {
+    setShowSearch(false);
+    setSearchQuery("");
+    setHighlightedMessageId(messageId);
+    requestAnimationFrame(() => {
+      const el = scrollRef.current?.querySelector(`[data-message-id="${messageId}"]`);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    });
+    setTimeout(() => setHighlightedMessageId(null), 2600);
+  };
+
   const handleTyping = (val) => {
     setText(val);
-    localStorage.setItem(draftKey, val);
+    if (!editingMessage) localStorage.setItem(draftKey, val);
     if (updateTyping) {
       updateTyping(true);
       if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
@@ -107,15 +135,87 @@ export default function CommunityChat() {
     }
   };
 
+  const handleFilePick = (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const type = validateChatAttachment(file);
+      const previewUrl = type === "image" || type === "video" ? URL.createObjectURL(file) : null;
+      setPendingAttachment({ file, type, previewUrl, name: file.name, size: file.size });
+    } catch (err) {
+      toast({ title: "Invalid attachment", description: err.message, variant: "destructive" });
+    }
+  };
+
+  const clearPendingAttachment = () => {
+    if (pendingAttachment?.previewUrl) URL.revokeObjectURL(pendingAttachment.previewUrl);
+    setPendingAttachment(null);
+  };
+
+  const handleStartEdit = (msg) => {
+    setReplyTo(null);
+    setEditingMessage(msg);
+    setText(msg.text || "");
+  };
+
+  const handleForward = async (targetChatId, sourceMessage) => {
+    try {
+      await forwardMessage({ targetChatId, sourceMessage });
+      toast({ title: "Message forwarded" });
+    } catch (err) {
+      toast({ title: "Forward failed", description: err.message, variant: "destructive" });
+    }
+  };
+
+  const handleStartGroupCall = async (callType) => {
+    try {
+      await placeGroupCall(id, callType);
+      toast({
+        title: `Group ${callType} call started`,
+        description: "Other members in this group can join now.",
+      });
+    } catch (err) {
+      toast({ title: "Group call failed", description: err.message, variant: "destructive" });
+    }
+  };
+
   const onSubmit = async (e) => {
     e.preventDefault();
     const val = text.trim();
-    if (!val) return;
+
+    if (editingMessage) {
+      if (!val) return;
+      try {
+        await editMessage({ messageId: editingMessage.id, text: val });
+        setEditingMessage(null);
+        setText("");
+        toast({ title: "Message updated" });
+      } catch (err) {
+        toast({ title: "Edit failed", description: err.message, variant: "destructive" });
+      }
+      return;
+    }
+
+    if (!val && !pendingAttachment) return;
     try {
+      const attachmentPayload = pendingAttachment
+        ? {
+            type: pendingAttachment.type,
+            file: pendingAttachment.file,
+            fileName: pendingAttachment.name,
+            fileSize: pendingAttachment.size,
+          }
+        : null;
       setText("");
       localStorage.removeItem(draftKey);
       setShowEmoji(false);
-      await sendMessage({ text: val, replyToId: replyTo?.id ?? null });
+      clearPendingAttachment();
+      await sendMessage({
+        text: val,
+        attachment: attachmentPayload,
+        replyToId: replyTo?.id ?? null,
+      });
       setReplyTo(null);
     } catch (err) {
       toast({ title: "Failed to send", description: err.message, variant: "destructive" });
@@ -200,7 +300,7 @@ export default function CommunityChat() {
                 <span className="material-symbols-outlined text-white text-[20px]">groups</span>
               )}
             </div>
-            <h1 className="text-xs font-semibold tracking-wide max-w-[180px] truncate">{groupName}</h1>
+            <h1 className="text-xs font-semibold tracking-wide max-w-[160px] truncate">{groupName}</h1>
             <span className="text-[9px] text-slate-400 font-medium">
               {memberCount} member{memberCount !== 1 ? "s" : ""}
               {onlineCount > 0 ? ` · ${onlineCount} online` : ""}
@@ -208,13 +308,35 @@ export default function CommunityChat() {
           </button>
         }
         right={
-          <button
-            type="button"
-            onClick={() => setShowOptions(true)}
-            className="min-w-11 min-h-11 flex items-center justify-center text-slate-400 hover:bg-white/5 rounded-full transition-colors"
-          >
-            <span className="material-symbols-outlined text-[24px]">more_horiz</span>
-          </button>
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              disabled={isCallBusy}
+              onClick={() => handleStartGroupCall("audio")}
+              className="min-w-9 min-h-9 flex items-center justify-center text-slate-300 hover:bg-white/5 rounded-full transition-colors disabled:opacity-40"
+              aria-label="Group audio call"
+              title="Start group audio call"
+            >
+              <span className="material-symbols-outlined text-[21px]">call</span>
+            </button>
+            <button
+              type="button"
+              disabled={isCallBusy}
+              onClick={() => handleStartGroupCall("video")}
+              className="min-w-9 min-h-9 flex items-center justify-center text-slate-300 hover:bg-white/5 rounded-full transition-colors disabled:opacity-40"
+              aria-label="Group video call"
+              title="Start group video call"
+            >
+              <span className="material-symbols-outlined text-[21px]">videocam</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowOptions(true)}
+              className="min-w-9 min-h-9 flex items-center justify-center text-slate-400 hover:bg-white/5 rounded-full transition-colors"
+            >
+              <span className="material-symbols-outlined text-[22px]">more_horiz</span>
+            </button>
+          </div>
         }
         className={theme.header}
       />
@@ -234,10 +356,16 @@ export default function CommunityChat() {
             </button>
           </div>
           {searchResults.length > 0 && (
-            <div className="mt-2 max-h-32 overflow-y-auto space-y-1">
+            <div className="mt-2 max-h-36 overflow-y-auto space-y-1">
               {searchResults.map((msg) => (
-                <button key={msg.id} type="button" onClick={() => { setShowSearch(false); setSearchQuery(""); }} className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-white/5 text-xs text-slate-300 truncate">
-                  {msg.senderName}: {msg.text}
+                <button
+                  key={msg.id}
+                  type="button"
+                  onClick={() => jumpToMessage(msg.id)}
+                  className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-white/10 text-xs text-slate-200 flex items-center justify-between gap-2"
+                >
+                  <span className="truncate">{msg.senderName}: {msg.text}</span>
+                  <span className="text-[10px] text-[#3b82f6] shrink-0">Jump</span>
                 </button>
               ))}
             </div>
@@ -254,7 +382,10 @@ export default function CommunityChat() {
         isGroup
         menuMessageId={menuMessageId}
         setMenuMessageId={setMenuMessageId}
-        onReply={setReplyTo}
+        highlightedMessageId={highlightedMessageId}
+        onReply={(msg) => { setEditingMessage(null); setReplyTo(msg); }}
+        onEdit={handleStartEdit}
+        onForward={setForwardingMessage}
         onDelete={handleDeleteMessage}
         onToggleReaction={(messageId, emoji) => toggleReaction({ messageId, emoji })}
         isDeleting={isDeleting}
@@ -263,13 +394,46 @@ export default function CommunityChat() {
       />
 
       <footer className={`shrink-0 px-4 pb-[calc(1rem+env(safe-area-inset-bottom))] pt-2 ${theme.footer} border-t border-white/5 z-10`}>
-        {replyTo && (
+        {editingMessage && (
+          <div className="mb-2 flex items-center justify-between gap-2 bg-amber-500/15 border border-amber-500/30 rounded-xl px-3 py-2">
+            <div className="min-w-0">
+              <p className="text-[10px] text-amber-300 font-bold uppercase">Editing message</p>
+              <p className="text-xs text-slate-200 truncate">{editingMessage.text}</p>
+            </div>
+            <button type="button" onClick={() => { setEditingMessage(null); setText(""); }} className="text-slate-300 shrink-0">
+              <span className="material-symbols-outlined text-[18px]">close</span>
+            </button>
+          </div>
+        )}
+        {replyTo && !editingMessage && (
           <div className="mb-2 flex items-center justify-between gap-2 bg-[#1a2332] border border-white/10 rounded-xl px-3 py-2">
             <div className="min-w-0">
               <p className="text-[10px] text-[#3b82f6] font-semibold">Replying to {replyTo.senderName ?? "message"}</p>
-              <p className="text-xs text-slate-300 truncate">{replyTo.mediaType === "audio" ? "Voice message" : replyTo.text}</p>
+              <p className="text-xs text-slate-300 truncate">{replyTo.mediaType === "audio" ? "Voice message" : replyTo.text || replyTo.mediaType}</p>
             </div>
             <button type="button" onClick={() => setReplyTo(null)} className="text-slate-400 shrink-0">
+              <span className="material-symbols-outlined text-[18px]">close</span>
+            </button>
+          </div>
+        )}
+        {pendingAttachment && (
+          <div className="mb-2 flex items-center justify-between gap-2 bg-[#1a2332] border border-white/10 rounded-2xl p-2.5">
+            <div className="flex items-center gap-2.5 min-w-0">
+              {pendingAttachment.type === "image" && pendingAttachment.previewUrl ? (
+                <img src={pendingAttachment.previewUrl} alt="" className="w-10 h-10 rounded-lg object-cover shrink-0" />
+              ) : (
+                <div className="w-10 h-10 rounded-lg bg-white/10 flex items-center justify-center shrink-0">
+                  <span className="material-symbols-outlined text-[20px] text-[#3b82f6]">
+                    {pendingAttachment.type === "video" ? "movie" : "description"}
+                  </span>
+                </div>
+              )}
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-white truncate">{pendingAttachment.name}</p>
+                <p className="text-[10px] text-slate-400 capitalize">{pendingAttachment.type}</p>
+              </div>
+            </div>
+            <button type="button" onClick={clearPendingAttachment} className="text-slate-400 hover:text-white shrink-0">
               <span className="material-symbols-outlined text-[18px]">close</span>
             </button>
           </div>
@@ -300,17 +464,33 @@ export default function CommunityChat() {
             ))}
           </div>
         )}
-        <form onSubmit={onSubmit} className="flex items-end gap-2 bg-[#1a2332] border border-white/10 rounded-3xl p-1.5 shadow-xl">
+        <form onSubmit={onSubmit} className="flex items-end gap-1.5 bg-[#1a2332] border border-white/10 rounded-3xl p-1.5 shadow-xl">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept={ALLOWED_CHAT_ACCEPT}
+            className="hidden"
+            onChange={handleFilePick}
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={voice.isRecording || voice.hasPreview || Boolean(editingMessage)}
+            className="p-2.5 text-slate-400 hover:text-white bg-[#253043] rounded-full shrink-0 disabled:opacity-40"
+            title="Attach photo, video, or file"
+          >
+            <span className="material-symbols-outlined text-[20px]">attach_file</span>
+          </button>
           <button type="button" onClick={() => setShowEmoji((v) => !v)} disabled={voice.isRecording || voice.hasPreview} className="p-2.5 text-slate-400 hover:text-white bg-[#253043] rounded-full shrink-0 disabled:opacity-40">
             <span className="material-symbols-outlined text-[20px]">mood</span>
           </button>
-          <button type="button" onClick={voice.isRecording ? voice.stopRecording : handleStartVoice} disabled={isSending || voice.hasPreview || Boolean(text.trim())} className={`p-2.5 rounded-full shrink-0 disabled:opacity-40 ${voice.isRecording ? "bg-red-500 text-white" : "text-slate-400 bg-[#253043]"}`}>
+          <button type="button" onClick={voice.isRecording ? voice.stopRecording : handleStartVoice} disabled={isSending || voice.hasPreview || Boolean(text.trim()) || Boolean(pendingAttachment) || Boolean(editingMessage)} className={`p-2.5 rounded-full shrink-0 disabled:opacity-40 ${voice.isRecording ? "bg-red-500 text-white" : "text-slate-400 bg-[#253043]"}`}>
             <span className="material-symbols-outlined text-[20px]">{voice.isRecording ? "stop" : "mic"}</span>
           </button>
           <textarea
             value={text}
             onChange={(e) => handleTyping(e.target.value)}
-            placeholder="Message the group..."
+            placeholder={editingMessage ? "Edit message..." : pendingAttachment ? "Add a caption..." : "Message the group..."}
             disabled={voice.isRecording || voice.hasPreview}
             className="flex-1 bg-transparent border-none text-white text-[15px] px-2 py-3 max-h-24 min-h-[44px] resize-none focus:outline-none hide-scrollbar leading-tight disabled:opacity-50"
             rows={1}
@@ -321,8 +501,12 @@ export default function CommunityChat() {
               }
             }}
           />
-          <button type="submit" disabled={isSending || !text.trim() || voice.isRecording || voice.hasPreview} className={`p-2.5 rounded-full shrink-0 ${text.trim() ? "bg-[#3b82f6] text-white" : "bg-[#253043] text-slate-500"}`}>
-            <span className="material-symbols-outlined text-[20px] ml-0.5">send</span>
+          <button
+            type="submit"
+            disabled={isSending || isEditing || (!text.trim() && !pendingAttachment) || voice.isRecording || voice.hasPreview}
+            className={`p-2.5 rounded-full shrink-0 ${text.trim() || pendingAttachment ? "bg-[#3b82f6] text-white" : "bg-[#253043] text-slate-500"}`}
+          >
+            <span className="material-symbols-outlined text-[20px] ml-0.5">{editingMessage ? "check" : "send"}</span>
           </button>
         </form>
       </footer>
@@ -344,6 +528,13 @@ export default function CommunityChat() {
             onMute={(hours) => chatMutation.mutateAsync({ type: "mute", hours }).then(() => toast({ title: hours ? "Notifications muted" : "Notifications unmuted" }))}
             onArchive={handleArchive}
             onThemeChange={(themeId) => chatMutation.mutateAsync({ type: "theme", theme: themeId }).then(() => toast({ title: "Theme updated" }))}
+          />
+        )}
+        {forwardingMessage && (
+          <ForwardMessageModal
+            message={forwardingMessage}
+            onForward={handleForward}
+            onClose={() => setForwardingMessage(null)}
           />
         )}
       </AnimatePresence>

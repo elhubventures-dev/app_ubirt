@@ -1,5 +1,7 @@
-import { authenticateRequest, getAdminSupabase } from "../payment/auth.js";
+import { authenticateRequest } from "../payment/auth.js";
 import { createDailyMeetingToken } from "../daily.js";
+import { publishCallEvents } from "../ablyPublish.js";
+import { getCallSessionById, updateCallSession } from "./callStore.js";
 import { getProfileDisplayName } from "./helpers.js";
 
 export async function handleJoinCall(req, res) {
@@ -14,13 +16,7 @@ export async function handleJoinCall(req, res) {
   }
 
   try {
-    const admin = getAdminSupabase();
-    const { data: session, error } = await admin
-      .from("call_sessions")
-      .select("*")
-      .eq("id", callId)
-      .maybeSingle();
-    if (error) throw error;
+    const session = await getCallSessionById(callId);
     if (!session) {
       return res.status(404).json({ error: "Call not found" });
     }
@@ -43,11 +39,15 @@ export async function handleJoinCall(req, res) {
       callType: session.call_type,
     });
 
+    let updated = session;
     if (session.status === "ringing") {
-      await admin
-        .from("call_sessions")
-        .update({ status: "active", started_at: new Date().toISOString() })
-        .eq("id", callId);
+      updated = await updateCallSession(callId, {
+        status: "active",
+        startedAt: new Date().toISOString(),
+      });
+      if (updated) {
+        await publishCallEvents([session.initiated_by, session.callee_id], updated);
+      }
     }
 
     return res.status(200).json({

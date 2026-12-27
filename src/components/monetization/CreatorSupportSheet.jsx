@@ -5,17 +5,31 @@ import { useQueryClient } from "@tanstack/react-query";
 import { dataProvider } from "@/api/dataProvider";
 import { useToast } from "@/components/ui/use-toast";
 import { PrimaryButton } from "@/components/ui/PrimaryButton";
+import { useCallOptional } from "@/context/CallContext";
 
 export default function CreatorSupportSheet({ profile, onClose }) {
   const { toast } = useToast();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const callApi = useCallOptional();
+
+  const callSessionPrice = profile?.paidCallPriceCoins ?? 150;
+  const callRatePerMin = profile?.paidCallRatePerMin ?? 20;
+
   const [tab, setTab] = useState(
     profile?.subscriptionPrice ? "subscribe" : profile?.paidDmPrice ? "dm" : "tip"
   );
   const [amount, setAmount] = useState(String(profile?.tipMinCoins ?? 10));
   const [message, setMessage] = useState("");
+  const [callType, setCallType] = useState("video");
+  const [billingMode, setBillingMode] = useState("session"); // "session" | "minute"
+  const [minutes, setMinutes] = useState(15);
   const [loading, setLoading] = useState(false);
+
+  const computedCallCoins =
+    billingMode === "session"
+      ? callSessionPrice
+      : Math.max(1, Number(minutes) || 5) * callRatePerMin;
 
   const refreshWallet = () => {
     queryClient.invalidateQueries({ queryKey: ["wallet-balance"] });
@@ -69,10 +83,53 @@ export default function CreatorSupportSheet({ profile, onClose }) {
     }
   };
 
+  const handleBookPaidCall = async () => {
+    setLoading(true);
+    try {
+      const result = await dataProvider.bookPaidCallSession({
+        creatorId: profile.id,
+        creatorUsername: profile.username,
+        coins: computedCallCoins,
+        callType,
+        minutes: billingMode === "session" ? 15 : Number(minutes) || 10,
+      });
+      refreshWallet();
+      toast({
+        title: `1:1 ${callType} session booked!`,
+        description: `${computedCallCoins} coins paid · connecting session with @${profile.username}.`,
+      });
+      onClose();
+      // Start or navigate to DM/call session cleanly
+      if (dataProvider.startDirectConversation && profile.id) {
+        try {
+          const conv = await dataProvider.startDirectConversation(profile.id);
+          if (conv?.id && callApi?.placeCall) {
+            await callApi.placeCall(conv.id, callType);
+            return;
+          }
+          if (conv?.id) {
+            navigate(`/chat/${conv.id}`);
+            return;
+          }
+        } catch {
+          // Fall back silently if conversation creation is not needed
+        }
+      }
+      if (result?.conversationId) {
+        navigate(`/chat/${result.conversationId}`);
+      }
+    } catch (err) {
+      toast({ title: "Booking failed", description: err.message, variant: "destructive" });
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const tabs = [
     profile?.subscriptionPrice ? { id: "subscribe", label: "Subscribe" } : null,
     { id: "tip", label: "Tip" },
     profile?.paidDmPrice ? { id: "dm", label: "Paid DM" } : null,
+    { id: "call", label: "1:1 Call" },
   ].filter(Boolean);
 
   return (
@@ -95,13 +152,13 @@ export default function CreatorSupportSheet({ profile, onClose }) {
         <p className="text-xs text-slate-400 mb-4">Uses platform coins · Creators receive 80% as gift coins</p>
 
         {tabs.length > 1 && (
-          <div className="flex gap-2 mb-4">
+          <div className="flex gap-1.5 mb-4">
             {tabs.map((t) => (
               <button
                 key={t.id}
                 type="button"
                 onClick={() => setTab(t.id)}
-                className={`flex-1 py-2 rounded-xl text-sm font-semibold ${
+                className={`flex-1 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-colors ${
                   tab === t.id ? "bg-[#3b82f6] text-white" : "bg-white/5 text-slate-400"
                 }`}
               >
@@ -161,6 +218,82 @@ export default function CreatorSupportSheet({ profile, onClose }) {
               className="w-full rounded-xl"
             >
               {loading ? "Sending..." : `Send paid DM (${profile.paidDmPrice}+ coins)`}
+            </PrimaryButton>
+          </div>
+        ) : null}
+
+        {tab === "call" ? (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setCallType("video")}
+                className={`p-3 rounded-2xl border text-left transition-colors ${
+                  callType === "video"
+                    ? "bg-[#3b82f6]/15 border-[#3b82f6] text-white"
+                    : "bg-white/5 border-white/10 text-slate-400"
+                }`}
+              >
+                <span className="material-symbols-outlined text-[20px] block mb-1">videocam</span>
+                <p className="text-xs font-bold">1:1 Video Call</p>
+              </button>
+              <button
+                type="button"
+                onClick={() => setCallType("audio")}
+                className={`p-3 rounded-2xl border text-left transition-colors ${
+                  callType === "audio"
+                    ? "bg-[#3b82f6]/15 border-[#3b82f6] text-white"
+                    : "bg-white/5 border-white/10 text-slate-400"
+                }`}
+              >
+                <span className="material-symbols-outlined text-[20px] block mb-1">call</span>
+                <p className="text-xs font-bold">1:1 Audio Call</p>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setBillingMode("session")}
+                className={`p-3 rounded-xl border text-left ${
+                  billingMode === "session"
+                    ? "bg-emerald-500/15 border-emerald-500/50 text-white"
+                    : "bg-white/5 border-white/10 text-slate-400"
+                }`}
+              >
+                <p className="text-xs font-bold">15-min Session</p>
+                <p className="text-[11px] text-emerald-300 font-semibold mt-0.5">{callSessionPrice} coins flat</p>
+              </button>
+              <button
+                type="button"
+                onClick={() => setBillingMode("minute")}
+                className={`p-3 rounded-xl border text-left ${
+                  billingMode === "minute"
+                    ? "bg-emerald-500/15 border-emerald-500/50 text-white"
+                    : "bg-white/5 border-white/10 text-slate-400"
+                }`}
+              >
+                <p className="text-xs font-bold">Per-Minute</p>
+                <p className="text-[11px] text-emerald-300 font-semibold mt-0.5">{callRatePerMin} coins / min</p>
+              </button>
+            </div>
+
+            {billingMode === "minute" && (
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Prepay minutes (5 – 60 min)</label>
+                <input
+                  type="number"
+                  min="5"
+                  max="60"
+                  value={minutes}
+                  onChange={(e) => setMinutes(e.target.value)}
+                  className="w-full rounded-xl bg-[#0d1420] border border-white/10 px-4 py-2.5 text-white text-sm"
+                />
+              </div>
+            )}
+
+            <PrimaryButton onClick={handleBookPaidCall} disabled={loading} className="w-full rounded-xl">
+              {loading ? "Booking session..." : `Book & Call (${computedCallCoins} coins)`}
             </PrimaryButton>
           </div>
         ) : null}

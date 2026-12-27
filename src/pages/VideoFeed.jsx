@@ -24,12 +24,28 @@ import { usePullToRefresh } from "@/hooks/usePullToRefresh";
 import PullToRefreshIndicator from "@/components/mobile/PullToRefreshIndicator";
 import FeedLoadingShell from "@/components/feed/FeedLoadingShell";
 
-function VideoPost({ post, isVisible, onLike, onBookmark, setExpandedPostId, isMutating, onAutoScroll, setOptionsPostId, setGiftPostId }) {
+function VideoPost({
+  post,
+  isVisible,
+  onLike,
+  onBookmark,
+  onUnlockPpv,
+  setExpandedPostId,
+  isMutating,
+  onAutoScroll,
+  setOptionsPostId,
+  setGiftPostId,
+}) {
   const videoRef = useRef(null);
   const viewedRef = useRef(false);
   const [isPlaying, setIsPlaying] = useState(true);
   const [showPlayOverlay, setShowPlayOverlay] = useState(false);
+  const [carouselIdx, setCarouselIdx] = useState(0);
+  const [unlockingPpv, setUnlockingPpv] = useState(false);
   const profileSlug = post.username || post.author;
+
+  const carouselSlides = Array.isArray(post.media_urls) && post.media_urls.length > 1 ? post.media_urls : null;
+  const isPpvLocked = Boolean(post.ppvPriceCoins > 0 && !post.ppvUnlocked);
 
   useEffect(() => {
     if (isVisible && post.id && !viewedRef.current) {
@@ -41,15 +57,27 @@ function VideoPost({ post, isVisible, onLike, onBookmark, setExpandedPostId, isM
   useEffect(() => {
     if (!videoRef.current) return;
     const autoplayEnabled = getPreference("autoplay", true);
-    if (isVisible && autoplayEnabled) {
+    if (isVisible && autoplayEnabled && !isPpvLocked && !post.locked) {
+      if (typeof post.trimStart === "number" && post.trimStart > 0) {
+        try {
+          videoRef.current.currentTime = post.trimStart;
+        } catch {
+          // ignore
+        }
+      }
       videoRef.current.play().catch(() => {});
       setIsPlaying(true);
     } else {
       videoRef.current.pause();
-      videoRef.current.currentTime = 0;
+      videoRef.current.currentTime = post.trimStart || 0;
       setIsPlaying(false);
     }
-  }, [isVisible]);
+  }, [isVisible, isPpvLocked, post.locked, post.trimStart]);
+
+  const handleVideoEnded = () => {
+    dataProvider.recordWatchCompletion?.(post, 1).catch(() => {});
+    if (onAutoScroll) onAutoScroll();
+  };
 
   // Handle double tap to like & single tap to play/pause
   const [showHeart, setShowHeart] = useState(false);
@@ -59,14 +87,12 @@ function VideoPost({ post, isVisible, onLike, onBookmark, setExpandedPostId, isM
     if (clickTimeout.current) {
       clearTimeout(clickTimeout.current);
       clickTimeout.current = null;
-      // Double tap
       if (!post.liked) {
         onLike(post.id);
       }
       setShowHeart(true);
       setTimeout(() => setShowHeart(false), 800);
     } else {
-      // Single tap timeout
       clickTimeout.current = setTimeout(() => {
         clickTimeout.current = null;
         if (videoRef.current) {
@@ -80,18 +106,74 @@ function VideoPost({ post, isVisible, onLike, onBookmark, setExpandedPostId, isM
           setShowPlayOverlay(true);
           setTimeout(() => setShowPlayOverlay(false), 600);
         }
-      }, 250); // wait 250ms for a second tap
+      }, 250);
     }
   };
 
-  const hasMedia = !!post.media_url;
-  const showAsImage = isImagePost(post);
+  const hasMedia = Boolean(post.media_url || carouselSlides);
+  const showAsImage = isImagePost(post) && !carouselSlides;
+  const isDuetSplit = post.remixType === "duet" && post.remixSource?.media_url;
 
   return (
     <div className="relative w-full h-[100dvh] bg-black snap-start flex justify-center items-center overflow-hidden">
       {/* Media Background */}
       {hasMedia ? (
-        showAsImage ? (
+        isDuetSplit ? (
+          <div className="w-full h-full grid grid-cols-2 bg-black" onClick={handleTap}>
+            <div className="relative h-full overflow-hidden border-r border-white/15">
+              {post.media_type === "video" ? (
+                <video ref={videoRef} src={post.media_url} className="w-full h-full object-cover" muted playsInline onEnded={handleVideoEnded} />
+              ) : (
+                <img src={post.media_url} alt="Duet response" className="w-full h-full object-cover" />
+              )}
+              <span className="absolute top-24 left-2 px-2 py-0.5 rounded-full bg-black/60 text-[10px] font-bold text-white">
+                @{profileSlug}
+              </span>
+            </div>
+            <div className="relative h-full overflow-hidden">
+              <img src={post.remixSource.media_url} alt="Original post" className="w-full h-full object-cover" />
+              <span className="absolute top-24 right-2 px-2 py-0.5 rounded-full bg-violet-600/80 text-[10px] font-bold text-white">
+                @{post.remixSource.username}
+              </span>
+            </div>
+          </div>
+        ) : carouselSlides ? (
+          <div className="w-full h-full relative" onClick={handleTap}>
+            <img src={carouselSlides[carouselIdx]} alt={`Slide ${carouselIdx + 1}`} className="w-full h-full object-cover" />
+            {carouselIdx > 0 && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setCarouselIdx((i) => Math.max(0, i - 1));
+                }}
+                className="absolute left-3 top-1/2 -translate-y-1/2 z-20 w-9 h-9 rounded-full bg-black/50 text-white flex items-center justify-center"
+              >
+                <span className="material-symbols-outlined">chevron_left</span>
+              </button>
+            )}
+            {carouselIdx < carouselSlides.length - 1 && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setCarouselIdx((i) => Math.min(carouselSlides.length - 1, i + 1));
+                }}
+                className="absolute right-16 top-1/2 -translate-y-1/2 z-20 w-9 h-9 rounded-full bg-black/50 text-white flex items-center justify-center"
+              >
+                <span className="material-symbols-outlined">chevron_right</span>
+              </button>
+            )}
+            <div className="absolute top-24 right-4 z-20 px-2.5 py-1 rounded-full bg-black/60 text-[11px] font-bold text-white">
+              {carouselIdx + 1} / {carouselSlides.length}
+            </div>
+            <div className="absolute bottom-24 left-1/2 -translate-x-1/2 z-20 flex gap-1.5">
+              {carouselSlides.map((_, idx) => (
+                <span key={idx} className={`h-1.5 rounded-full transition-all ${idx === carouselIdx ? "w-5 bg-white" : "w-1.5 bg-white/40"}`} />
+              ))}
+            </div>
+          </div>
+        ) : showAsImage ? (
           <img src={post.media_url} alt="Post media" className="w-full h-full object-cover" onClick={handleTap} />
         ) : post.mux_playback_id ? (
           <div onClick={handleTap} className="w-full h-full overflow-hidden relative">
@@ -102,7 +184,7 @@ function VideoPost({ post, isVisible, onLike, onBookmark, setExpandedPostId, isM
               loop={false}
               muted
               autoPlay="muted"
-              onEnded={() => onAutoScroll && onAutoScroll()}
+              onEnded={handleVideoEnded}
               streamType="on-demand"
               style={{ "--controls": "none", "--media-object-fit": "cover" }}
             />
@@ -111,12 +193,19 @@ function VideoPost({ post, isVisible, onLike, onBookmark, setExpandedPostId, isM
           <video
             ref={videoRef}
             src={post.media_url}
+            poster={post.coverUrl || undefined}
             className="w-full h-full object-cover"
             loop={false}
             muted
             playsInline
             onClick={handleTap}
-            onEnded={() => onAutoScroll && onAutoScroll()}
+            onTimeUpdate={(e) => {
+              if (typeof post.trimEnd === "number" && post.trimEnd > 0 && e.currentTarget.currentTime >= post.trimEnd) {
+                e.currentTarget.pause();
+                handleVideoEnded();
+              }
+            }}
+            onEnded={handleVideoEnded}
           />
         )
       ) : (
@@ -133,6 +222,31 @@ function VideoPost({ post, isVisible, onLike, onBookmark, setExpandedPostId, isM
           <Link to={`/user/${profileSlug}`} className="mt-4 px-6 py-2.5 rounded-full bg-violet-600 text-white font-semibold text-sm">
             View profile
           </Link>
+        </div>
+      ) : isPpvLocked ? (
+        <div className="absolute inset-0 z-20 bg-black/80 backdrop-blur-lg flex flex-col items-center justify-center px-8 text-center pointer-events-auto">
+          <div className="w-16 h-16 rounded-full bg-amber-500/20 border border-amber-500/40 flex items-center justify-center mb-3">
+            <span className="material-symbols-outlined text-amber-400 text-[34px]">monetization_on</span>
+          </div>
+          <p className="text-white font-bold text-lg">Pay-Per-View Exclusive</p>
+          <p className="text-slate-300 text-sm mt-1">
+            Unlock this post from @{profileSlug} forever for <span className="text-amber-400 font-bold">{post.ppvPriceCoins} coins</span>.
+          </p>
+          <button
+            type="button"
+            disabled={unlockingPpv}
+            onClick={async () => {
+              setUnlockingPpv(true);
+              try {
+                await onUnlockPpv?.(post);
+              } finally {
+                setUnlockingPpv(false);
+              }
+            }}
+            className="mt-5 px-6 py-3 rounded-full bg-amber-500 hover:bg-amber-400 text-black font-bold text-sm shadow-lg disabled:opacity-50"
+          >
+            {unlockingPpv ? "Unlocking..." : `Unlock for ${post.ppvPriceCoins} coins`}
+          </button>
         </div>
       ) : null}
 
@@ -171,6 +285,12 @@ function VideoPost({ post, isVisible, onLike, onBookmark, setExpandedPostId, isM
 
       {/* Info Area (Bottom Left) */}
       <div className="absolute bottom-24 left-4 right-20 pb-4 pointer-events-auto">
+        {post.remixType && post.remixSource?.username ? (
+          <p className="text-violet-300 text-xs mb-1 flex items-center gap-1 font-semibold">
+            <span className="material-symbols-outlined text-[14px]">splitscreen</span>
+            {post.remixType.toUpperCase()} with @{post.remixSource.username}
+          </p>
+        ) : null}
         {post.repostOf && post.originalUsername ? (
           <p className="text-slate-300 text-xs mb-1 flex items-center gap-1">
             <span className="material-symbols-outlined text-[14px]">repeat</span>
@@ -431,6 +551,13 @@ export default function VideoFeed() {
       <PullToRefreshIndicator offset={pullOffset} refreshing={isRefreshingFeed} />
       {/* Top Navigation Toggle */}
       <div className="absolute top-0 left-0 right-0 z-10 pt-12 pb-4 flex justify-center items-start gap-6 pointer-events-auto bg-gradient-to-b from-black/60 to-transparent">
+        <Link
+          to="/live"
+          className="absolute top-12 left-4 flex items-center gap-1 px-2.5 py-1 rounded-full bg-rose-600/85 text-white text-[11px] font-bold shadow-md"
+        >
+          <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
+          LIVE
+        </Link>
         <div className="absolute top-12 right-4 pointer-events-auto">
           <NotificationBell variant="overlay" />
         </div>
@@ -475,6 +602,15 @@ export default function VideoFeed() {
               isVisible={index === activePostIndex}
               onLike={handleLike}
               onBookmark={handleBookmark}
+              onUnlockPpv={async (target) => {
+                try {
+                  await dataProvider.unlockPpvPost(target.id, target.ppvPriceCoins);
+                  await refetch();
+                  toast({ title: "Post unlocked!", description: `Spent ${target.ppvPriceCoins} coins.` });
+                } catch (err) {
+                  toast({ title: "Unlock failed", description: err.message, variant: "destructive" });
+                }
+              }}
               setExpandedPostId={setExpandedPostId}
               isMutating={isMutating}
               onAutoScroll={handleAutoScroll}
@@ -608,6 +744,25 @@ export default function VideoFeed() {
                         </>
                       ) : (
                         <>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await dataProvider.markPostNotInterested(targetPost);
+                              await refetch();
+                              toast({
+                                title: "We'll show less like this",
+                                description: "Updated your For You recommendations.",
+                              });
+                              setOptionsPostId("");
+                            } catch (err) {
+                              toast({ title: "Feedback failed", description: err.message, variant: "destructive" });
+                            }
+                          }}
+                          className="flex items-center gap-3 text-slate-200 hover:bg-white/5 p-4 rounded-2xl transition-colors font-semibold"
+                        >
+                          <span className="material-symbols-outlined">visibility_off</span> Not interested
+                        </button>
                         <button
                           type="button"
                           onClick={() => {

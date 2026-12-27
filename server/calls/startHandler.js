@@ -1,6 +1,8 @@
-import { authenticateRequest, getAdminSupabase } from "../payment/auth.js";
+import { authenticateRequest } from "../payment/auth.js";
 import { applyRateLimit, getClientIp } from "../rateLimit.js";
 import { createDailyMeetingToken, createDailyRoom } from "../daily.js";
+import { publishCallEvents } from "../ablyPublish.js";
+import { getOpenCallSessions, insertCallSession } from "./callStore.js";
 import {
   getDirectConversationPeer,
   getProfileDisplayName,
@@ -40,20 +42,12 @@ export async function handleStartCall(req, res) {
       return res.status(403).json({ error: "You cannot call this user." });
     }
 
-    const admin = getAdminSupabase();
+    await expireStaleCalls(conversationId);
 
-    await expireStaleCalls(admin, conversationId);
-
-    const { data: activeCalls, error: activeError } = await admin
-      .from("call_sessions")
-      .select("*")
-      .eq("conversation_id", conversationId)
-      .in("status", ["ringing", "active"]);
-    if (activeError) throw activeError;
-
+    const activeCalls = await getOpenCallSessions(conversationId);
     const activeCall = activeCalls?.[0] ?? null;
     if (activeCall) {
-      const replaced = await cancelOutgoingRing(admin, activeCall, auth.user.id);
+      const replaced = await cancelOutgoingRing(activeCall, auth.user.id);
       if (!replaced) {
         return res.status(409).json({ error: "A call is already in progress for this chat." });
       }
@@ -63,26 +57,27 @@ export async function handleStartCall(req, res) {
     const room = await createDailyRoom({ roomName, callType });
     const callerName = await getProfileDisplayName(auth.user.id);
 
-    const { data: session, error: insertError } = await admin
-      .from("call_sessions")
-      .insert({
-        conversation_id: conversationId,
-        initiated_by: auth.user.id,
-        callee_id: peerId,
-        call_type: callType,
-        status: "ringing",
-        daily_room_name: room.name,
-        daily_room_url: room.url,
-      })
-      .select("*")
-      .single();
-    if (insertError) throw insertError;
+    const session = await insertCallSession({
+      conversationId,
+      initiatedBy: auth.user.id,
+      calleeId: peerId,
+      callType,
+      status: "ringing",
+      roomName: room.name,
+      roomUrl: room.url,
+    });
 
     const token = await createDailyMeetingToken({
       roomName: room.name,
       userName: callerName,
       isOwner: true,
       callType,
+    });
+
+    // Real-time call signaling via Ably (zero-Supabase)
+    await publishCallEvents([auth.user.id, peerId], {
+      ...session,
+      caller_name: callerName,
     });
 
     await dispatchPushToUser({

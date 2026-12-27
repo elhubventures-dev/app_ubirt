@@ -1,5 +1,7 @@
-import { authenticateRequest, getAdminSupabase } from "../payment/auth.js";
+import { authenticateRequest } from "../payment/auth.js";
 import { deleteDailyRoom } from "../daily.js";
+import { publishCallEvents } from "../ablyPublish.js";
+import { getCallSessionById, updateCallSession } from "./callStore.js";
 
 const VALID_STATUS = new Set(["ended", "declined", "missed", "cancelled"]);
 
@@ -18,13 +20,7 @@ export async function handleEndCall(req, res) {
   }
 
   try {
-    const admin = getAdminSupabase();
-    const { data: session, error } = await admin
-      .from("call_sessions")
-      .select("*")
-      .eq("id", callId)
-      .maybeSingle();
-    if (error) throw error;
+    const session = await getCallSessionById(callId);
     if (!session) {
       return res.status(404).json({ error: "Call not found" });
     }
@@ -40,18 +36,15 @@ export async function handleEndCall(req, res) {
       finalStatus = session.initiated_by === auth.user.id ? "cancelled" : "declined";
     }
 
-    const { data: updated, error: updateError } = await admin
-      .from("call_sessions")
-      .update({
-        status: finalStatus,
-        ended_at: new Date().toISOString(),
-      })
-      .eq("id", callId)
-      .select("*")
-      .single();
-    if (updateError) throw updateError;
+    const updated = await updateCallSession(callId, {
+      status: finalStatus,
+      endedAt: new Date().toISOString(),
+    });
 
     await deleteDailyRoom(session.daily_room_name);
+    if (updated) {
+      await publishCallEvents([session.initiated_by, session.callee_id], updated);
+    }
 
     return res.status(200).json({
       callId: updated.id,

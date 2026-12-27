@@ -28,3 +28,26 @@ export async function publishChatEvent(chatId, eventName, payload) {
     console.warn("Ably publish chat failed:", error?.message || error);
   }
 }
+
+/**
+ * Publish a real-time call signaling event to a specific user's private call channel (`calls:{userId}`).
+ */
+export async function publishCallEvent(userId, payload) {
+  if (!isAblyConfigured() || !userId || !payload) return;
+  try {
+    const rest = new Ably.Rest(process.env.ABLY_API_KEY);
+    const channel = rest.channels.get(`calls:${userId}`);
+    await channel.publish("call_event", payload);
+  } catch (error) {
+    console.warn("Ably publish call event failed:", error?.message || error);
+  }
+}
+
+/**
+ * Fan-out a call signaling event to multiple participants (e.g. caller + callee or group members).
+ */
+export async function publishCallEvents(userIds, payload) {
+  const uniqueIds = [...new Set((userIds || []).filter(Boolean))];
+  if (!isAblyConfigured() || !uniqueIds.length) return;
+  await Promise.all(uniqueIds.map((uid) => publishCallEvent(uid, payload)));
+}

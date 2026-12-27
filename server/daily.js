@@ -1,5 +1,9 @@
 const DAILY_API = "https://api.daily.co/v1";
 
+export function isDailyConfigured() {
+  return Boolean(process.env.DAILY_API_KEY);
+}
+
 function getDailyApiKey() {
   const key = process.env.DAILY_API_KEY;
   if (!key) throw new Error("DAILY_API_KEY is not configured on the server.");
@@ -26,7 +30,12 @@ async function dailyFetch(path, options = {}) {
   return json;
 }
 
-export async function createDailyRoom({ roomName, callType, expiresInSec = 3600 }) {
+export async function createDailyRoom({
+  roomName,
+  callType = "audio",
+  maxParticipants = 2,
+  expiresInSec = 3600,
+}) {
   const exp = Math.floor(Date.now() / 1000) + expiresInSec;
   const startVideoOff = callType !== "video";
 
@@ -36,7 +45,7 @@ export async function createDailyRoom({ roomName, callType, expiresInSec = 3600 
       name: roomName,
       privacy: "private",
       properties: {
-        max_participants: 2,
+        max_participants: maxParticipants,
         exp,
         enable_chat: false,
         enable_knocking: false,
@@ -51,7 +60,7 @@ export async function createDailyMeetingToken({
   roomName,
   userName,
   isOwner = false,
-  callType,
+  callType = "audio",
   expiresInSec = 3600,
 }) {
   const exp = Math.floor(Date.now() / 1000) + expiresInSec;
@@ -76,6 +85,7 @@ export async function createDailyMeetingToken({
 }
 
 export async function deleteDailyRoom(roomName) {
+  if (!roomName || !isDailyConfigured()) return;
   try {
     await dailyFetch(`/rooms/${encodeURIComponent(roomName)}`, { method: "DELETE" });
   } catch {

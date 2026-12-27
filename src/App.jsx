@@ -52,6 +52,8 @@ import AdminModeration from "./pages/AdminModeration";
 import AgeGateGuard from "@/components/safety/AgeGateGuard";
 import LocationFeed from "./pages/LocationFeed";
 import TermsOfService from "./pages/TermsOfService";
+import LiveHub from "./pages/LiveHub";
+import LiveRoom from "./pages/LiveRoom";
 import { CallProvider } from "@/context/CallContext";
 
 const LOGO_URL = "/pwa-192x192.png";
@@ -172,6 +174,8 @@ const AuthenticatedApp = () => {
       <Route path="/admin/moderation" element={<AdminModeration />} />
       <Route path="/upload" element={<Upload />} />
       <Route path="/create" element={<Camera />} />
+      <Route path="/live" element={<LiveHub />} />
+      <Route path="/live/:id" element={<LiveRoom />} />
       <Route path="/creator-studio" element={<CreatorStudio />} />
       <Route path="/achievements" element={<Achievements />} />
       <Route path="/wallet" element={<Wallet />} />

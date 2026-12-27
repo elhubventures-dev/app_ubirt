@@ -38,16 +38,20 @@ export function useCreatorStudio() {
     },
   });
   const publishUploadMutation = useMutation({
-    mutationFn: async (uploadId) => {
-      const result = await dataProvider.publishUpload(uploadId);
+    mutationFn: async (arg) => {
+      const uploadId = typeof arg === "string" ? arg : arg?.uploadId;
+      const options = typeof arg === "object" && arg !== null ? arg : {};
+      const result = await dataProvider.publishUpload(uploadId, options);
       if (dataProvider.createPostFromUpload) {
-        await dataProvider.createPostFromUpload(uploadId);
+        await dataProvider.createPostFromUpload(uploadId, options);
       }
       return result;
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["uploads"] });
       queryClient.invalidateQueries({ queryKey: ["feed"] });
+      queryClient.invalidateQueries({ queryKey: ["creator-stats"] });
+      queryClient.invalidateQueries({ queryKey: ["creator-analytics"] });
     },
   });
 

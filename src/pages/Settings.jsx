@@ -84,6 +84,12 @@ export default function Settings() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [hasEmailAuth, setHasEmailAuth] = useState(false);
 
+  const [verFullName, setVerFullName] = useState("");
+  const [verCategory, setVerCategory] = useState("Creator");
+  const [verPortfolio, setVerPortfolio] = useState("");
+  const [verNotes, setVerNotes] = useState("");
+  const [isSubmittingVer, setIsSubmittingVer] = useState(false);
+
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const avatarInputRef = useRef(null);
@@ -229,7 +235,11 @@ export default function Settings() {
   const { data: isAdmin = false } = useQuery({
     queryKey: ["is-admin"],
     queryFn: () => dataProvider.getIsAdmin(),
-    enabled: isLiveAuth,
+  });
+
+  const { data: myVerification, refetch: refetchVerification } = useQuery({
+    queryKey: ["my-verification"],
+    queryFn: () => dataProvider.getMyVerificationRequest(),
   });
 
   const { data: walletAudit = [] } = useQuery({
@@ -269,6 +279,7 @@ export default function Settings() {
         phone,
         website,
         location,
+        avatarFile,
         coverFile,
       });
       updateUserSession({
@@ -347,6 +358,29 @@ export default function Settings() {
       toast({ title: "Password update failed", description: error.message, variant: "destructive" });
     } finally {
       setIsSavingPassword(false);
+    }
+  };
+
+  const handleSubmitVerification = async (e) => {
+    e.preventDefault();
+    if (!verFullName.trim()) {
+      toast({ title: "Enter your full name", variant: "destructive" });
+      return;
+    }
+    setIsSubmittingVer(true);
+    try {
+      await dataProvider.submitVerificationRequest({
+        fullName: verFullName.trim(),
+        category: verCategory,
+        portfolioUrl: verPortfolio.trim(),
+        notes: verNotes.trim(),
+      });
+      await refetchVerification();
+      toast({ title: "Application submitted!", description: "Our moderation team will review your creator badge request." });
+    } catch (error) {
+      toast({ title: "Submission failed", description: error.message, variant: "destructive" });
+    } finally {
+      setIsSubmittingVer(false);
     }
   };
 
@@ -682,6 +716,85 @@ export default function Settings() {
             </section>
           ) : null}
 
+          {/* Creator Verification */}
+          <section>
+            <SectionTitle>Creator Verification</SectionTitle>
+            <div className="bg-white/5 border border-white/10 p-5 rounded-3xl space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="material-symbols-outlined text-[#3b82f6] text-[22px]">verified</span>
+                  <div>
+                    <p className="text-sm font-bold text-white">Verified Creator Badge</p>
+                    <p className="text-xs text-slate-400">Stand out across feed, live rooms, and search</p>
+                  </div>
+                </div>
+                {myVerification?.status && (
+                  <span
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-bold capitalize ${
+                      myVerification.status === "approved"
+                        ? "bg-emerald-500/20 text-emerald-300"
+                        : myVerification.status === "rejected"
+                          ? "bg-rose-500/20 text-rose-300"
+                          : "bg-amber-500/20 text-amber-300"
+                    }`}
+                  >
+                    {myVerification.status}
+                  </span>
+                )}
+              </div>
+
+              {myVerification?.status === "approved" ? (
+                <p className="text-xs text-emerald-300">
+                  Your account is verified! The verified badge appears on your profile and posts.
+                </p>
+              ) : myVerification?.status === "pending" ? (
+                <p className="text-xs text-slate-300">
+                  Your application for <span className="font-semibold text-white">{myVerification.fullName}</span> ({myVerification.category}) is currently under review.
+                </p>
+              ) : (
+                <form onSubmit={handleSubmitVerification} className="space-y-3 pt-1">
+                  {myVerification?.status === "rejected" && (
+                    <p className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/20 rounded-xl p-2.5">
+                      Previous request declined{myVerification.reviewerNote ? `: ${myVerification.reviewerNote}` : "."} You may re-apply below.
+                    </p>
+                  )}
+                  <InputField
+                    value={verFullName}
+                    onChange={(e) => setVerFullName(e.target.value)}
+                    placeholder="Legal or public creator name"
+                    className="w-full bg-[#0a0f16]/50 border-white/10"
+                  />
+                  <select
+                    value={verCategory}
+                    onChange={(e) => setVerCategory(e.target.value)}
+                    className="w-full rounded-xl bg-[#0a0f16] border border-white/10 px-3 py-2.5 text-sm text-white"
+                  >
+                    {["Creator", "Filmmaker & Educator", "Musician / Artist", "Tech & AI", "Business / Brand", "Public Figure"].map((cat) => (
+                      <option key={cat} value={cat}>{cat}</option>
+                    ))}
+                  </select>
+                  <InputField
+                    type="url"
+                    value={verPortfolio}
+                    onChange={(e) => setVerPortfolio(e.target.value)}
+                    placeholder="Portfolio or social link (https://...)"
+                    className="w-full bg-[#0a0f16]/50 border-white/10"
+                  />
+                  <textarea
+                    value={verNotes}
+                    onChange={(e) => setVerNotes(e.target.value)}
+                    rows={2}
+                    placeholder="Why should your account be verified?"
+                    className="w-full rounded-xl px-3 py-2 bg-[#0a0f16]/50 border border-white/10 text-white text-sm resize-none"
+                  />
+                  <PrimaryButton type="submit" disabled={isSubmittingVer} className="w-full rounded-xl">
+                    {isSubmittingVer ? "Submitting..." : "Apply for verification"}
+                  </PrimaryButton>
+                </form>
+              )}
+            </div>
+          </section>
+
           {isAdmin ? (
             <section>
               <SectionTitle>Admin</SectionTitle>
@@ -689,7 +802,7 @@ export default function Settings() {
                 to="/admin/moderation"
                 className="flex items-center justify-between p-4 bg-violet-500/10 border border-violet-500/20 rounded-2xl hover:bg-violet-500/20 transition-colors"
               >
-                <span className="text-sm font-medium text-violet-200">Moderation queue</span>
+                <span className="text-sm font-medium text-violet-200">Moderation, Verification &amp; Payouts</span>
                 <span className="material-symbols-outlined text-violet-300 text-[20px]">shield</span>
               </Link>
             </section>

@@ -1,7 +1,10 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useAuth } from "@/lib/AuthContext";
 import { getSupabase, isSupabaseConfigured } from "@/lib/supabaseClient";
-import { startCall, joinCall, endCall } from "@/lib/callsApi";
+import { isAblyRealtime, subscribeAblyCalls } from "@/lib/ablyClient";
+import { getRealtimeProvider } from "@/lib/platformConfig";
+import { startCall, startGroupCall, joinCall, endCall } from "@/lib/callsApi";
+import { dataProvider } from "@/api/dataProvider";
 import { useDailyCall } from "@/hooks/useDailyCall";
 import IncomingCallSheet from "@/components/calls/IncomingCallSheet";
 import ActiveCallOverlay from "@/components/calls/ActiveCallOverlay";
@@ -10,6 +13,7 @@ const CallContext = createContext(null);
 
 function mapSession(row, userId) {
   if (!row) return null;
+  const isGroupIncoming = Boolean(row.is_group && row.initiated_by !== userId && row.status === "ringing");
   return {
     id: row.id,
     conversationId: row.conversation_id,
@@ -19,8 +23,9 @@ function mapSession(row, userId) {
     roomName: row.daily_room_name,
     initiatedBy: row.initiated_by,
     calleeId: row.callee_id,
-    isIncoming: row.callee_id === userId && row.status === "ringing",
+    isIncoming: (row.callee_id === userId && row.status === "ringing") || isGroupIncoming,
     isOutgoing: row.initiated_by === userId,
+    isGroup: Boolean(row.is_group),
   };
 }
 
@@ -30,10 +35,12 @@ export function CallProvider({ children }) {
   const [activeSession, setActiveSession] = useState(null);
   const [incomingSession, setIncomingSession] = useState(null);
   const [isBusy, setIsBusy] = useState(false);
+  const callStartedAtRef = useRef(null);
 
   const clearSessions = useCallback(async () => {
     setActiveSession(null);
     setIncomingSession(null);
+    callStartedAtRef.current = null;
     await daily.destroy();
   }, [daily]);
 
@@ -43,7 +50,7 @@ export function CallProvider({ children }) {
       const session = mapSession(row, user.id);
       if (!session) return;
 
-      if (session.status === "ringing" && session.calleeId === user.id) {
+      if (session.isIncoming) {
         setIncomingSession(session);
         return;
       }
@@ -55,6 +62,7 @@ export function CallProvider({ children }) {
 
       if (session.status === "active") {
         setIncomingSession(null);
+        if (!callStartedAtRef.current) callStartedAtRef.current = Date.now();
         setActiveSession(session);
         return;
       }
@@ -69,7 +77,30 @@ export function CallProvider({ children }) {
   );
 
   useEffect(() => {
-    if (!user?.id || !isSupabaseConfigured()) return undefined;
+    if (!user?.id) return undefined;
+
+    // Preferred zero-Supabase path: Ably private user call channel (`calls:{userId}`)
+    if (isAblyRealtime()) {
+      let unsub = null;
+      let cancelled = false;
+      subscribeAblyCalls(user.id, (row) => {
+        if (!cancelled) handleSessionRow(row);
+      })
+        .then((fn) => {
+          if (cancelled) fn?.();
+          else unsub = fn;
+        })
+        .catch((err) => {
+          console.warn("Ably call subscription failed:", err?.message || err);
+        });
+      return () => {
+        cancelled = true;
+        unsub?.();
+      };
+    }
+
+    // Legacy Supabase Realtime fallback (only when explicitly on Supabase realtime)
+    if (getRealtimeProvider() !== "supabase" || !isSupabaseConfigured()) return undefined;
 
     const supabase = getSupabase();
     const channel = supabase
@@ -100,18 +131,63 @@ export function CallProvider({ children }) {
         callId = result.callId;
         const session = {
           id: result.callId,
-          conversationId: result.conversationId,
-          callType: result.callType,
-          status: result.status,
+          conversationId: result.conversationId || conversationId,
+          callType: result.callType || callType,
+          status: result.simulated ? "ringing" : result.status,
           roomUrl: result.roomUrl,
           roomName: result.roomName,
-          initiatedBy: user.id,
+          initiatedBy: user?.id || "me",
           calleeId: null,
           isIncoming: false,
           isOutgoing: true,
+          isGroup: false,
+          simulated: Boolean(result.simulated),
         };
+        callStartedAtRef.current = Date.now();
         setActiveSession(session);
-        await daily.join({ roomUrl: result.roomUrl, token: result.token, startVideo: callType === "video" });
+        if (result.roomUrl && !result.simulated) {
+          await daily.join({ roomUrl: result.roomUrl, token: result.token, startVideo: callType === "video" });
+        }
+        return session;
+      } catch (err) {
+        if (callId) {
+          await endCall({ callId, status: "cancelled" }).catch(() => {});
+          await clearSessions();
+        }
+        throw err;
+      } finally {
+        setIsBusy(false);
+      }
+    },
+    [daily, user?.id, clearSessions]
+  );
+
+  const placeGroupCall = useCallback(
+    async (conversationId, callType = "audio") => {
+      setIsBusy(true);
+      let callId = null;
+      try {
+        const result = await startGroupCall({ conversationId, callType });
+        callId = result.callId;
+        const session = {
+          id: result.callId,
+          conversationId: result.conversationId || conversationId,
+          callType: result.callType || callType,
+          status: "ringing",
+          roomUrl: result.roomUrl,
+          roomName: result.roomName,
+          initiatedBy: user?.id || "me",
+          calleeId: null,
+          isIncoming: false,
+          isOutgoing: true,
+          isGroup: true,
+          simulated: Boolean(result.simulated),
+        };
+        callStartedAtRef.current = Date.now();
+        setActiveSession(session);
+        if (result.roomUrl && !result.simulated) {
+          await daily.join({ roomUrl: result.roomUrl, token: result.token, startVideo: callType === "video" });
+        }
         return session;
       } catch (err) {
         if (callId) {
@@ -131,17 +207,20 @@ export function CallProvider({ children }) {
     setIsBusy(true);
     try {
       const result = await joinCall({ callId: incomingSession.id });
+      callStartedAtRef.current = Date.now();
       setIncomingSession(null);
       setActiveSession({
         ...incomingSession,
         status: "active",
         roomUrl: result.roomUrl,
       });
-      await daily.join({
-        roomUrl: result.roomUrl,
-        token: result.token,
-        startVideo: incomingSession.callType === "video",
-      });
+      if (result.roomUrl && !result.simulated) {
+        await daily.join({
+          roomUrl: result.roomUrl,
+          token: result.token,
+          startVideo: incomingSession.callType === "video",
+        });
+      }
     } finally {
       setIsBusy(false);
     }
@@ -151,6 +230,15 @@ export function CallProvider({ children }) {
     if (!incomingSession) return;
     try {
       await endCall({ callId: incomingSession.id, status: "declined" });
+      if (incomingSession.conversationId && dataProvider.logCallMessage) {
+        await dataProvider
+          .logCallMessage(incomingSession.conversationId, {
+            callType: incomingSession.callType || "audio",
+            status: "declined",
+            durationSec: 0,
+          })
+          .catch(() => {});
+      }
     } finally {
       setIncomingSession(null);
     }
@@ -159,27 +247,42 @@ export function CallProvider({ children }) {
   const hangUp = useCallback(async () => {
     const session = activeSession || incomingSession;
     if (!session) return;
+    const durationSec = callStartedAtRef.current
+      ? Math.max(0, Math.round((Date.now() - callStartedAtRef.current) / 1000))
+      : 0;
+    const finalStatus =
+      session.status === "ringing" && !session.simulated ? "cancelled" : "ended";
     try {
       await endCall({
         callId: session.id,
-        status: session.status === "ringing" ? "cancelled" : "ended",
-      });
+        status: finalStatus,
+      }).catch(() => {});
+      if (session.conversationId && dataProvider.logCallMessage) {
+        await dataProvider
+          .logCallMessage(session.conversationId, {
+            callType: session.callType || "audio",
+            status: finalStatus === "cancelled" && durationSec < 3 ? "missed" : "completed",
+            durationSec,
+          })
+          .catch(() => {});
+      }
     } finally {
       await clearSessions();
     }
   }, [activeSession, incomingSession, clearSessions]);
 
   useEffect(() => {
-    if (!activeSession?.isOutgoing || activeSession.status !== "ringing") return undefined;
+    if (!activeSession?.isOutgoing || activeSession.status !== "ringing" || activeSession.simulated) return undefined;
     const timer = setTimeout(() => {
       hangUp();
     }, 45_000);
     return () => clearTimeout(timer);
-  }, [activeSession?.id, activeSession?.isOutgoing, activeSession?.status, hangUp]);
+  }, [activeSession?.id, activeSession?.isOutgoing, activeSession?.status, activeSession?.simulated, hangUp]);
 
   const value = useMemo(
     () => ({
       placeCall,
+      placeGroupCall,
       acceptIncoming,
       declineIncoming,
       hangUp,
@@ -188,7 +291,7 @@ export function CallProvider({ children }) {
       isBusy,
       daily,
     }),
-    [placeCall, acceptIncoming, declineIncoming, hangUp, activeSession, incomingSession, isBusy, daily]
+    [placeCall, placeGroupCall, acceptIncoming, declineIncoming, hangUp, activeSession, incomingSession, isBusy, daily]
   );
 
   return (
@@ -202,7 +305,7 @@ export function CallProvider({ children }) {
           isBusy={isBusy}
         />
       ) : null}
-      {activeSession && (daily.isJoined || activeSession.status === "ringing") ? (
+      {activeSession && (daily.isJoined || activeSession.status === "ringing" || activeSession.simulated) ? (
         <ActiveCallOverlay session={activeSession} onHangUp={hangUp} daily={daily} />
       ) : null}
     </CallContext.Provider>

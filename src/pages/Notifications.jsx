@@ -1,10 +1,11 @@
 import { useNavigate } from "react-router-dom";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import PullToRefresh from "@/components/mobile/PullToRefresh";
 import { dataProvider } from "@/api/dataProvider";
 import { useNotifications } from "@/hooks/useNotifications";
 import { getNotificationPath } from "@/lib/notificationLinks";
 import { SkeletonRow } from "@/components/ui/SkeletonRow";
+import { useToast } from "@/components/ui/use-toast";
 import { motion, AnimatePresence } from "framer-motion";
 
 const iconMap = {
@@ -19,11 +20,33 @@ const iconMap = {
 export default function Notifications() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { toast } = useToast();
   const { data: items = [], isLoading, markAllRead, markRead, isMarkingRead } = useNotifications();
+  const { data: coAuthorInvites = [] } = useQuery({
+    queryKey: ["coauthor-invites"],
+    queryFn: () => dataProvider.getCoAuthorInvites?.() ?? [],
+  });
+  const pendingInvites = coAuthorInvites.filter((inv) => inv.status === "pending");
   const unreadCount = items.filter((item) => !item.read).length;
 
   const refreshNotifications = async () => {
-    await queryClient.invalidateQueries({ queryKey: ["notifications"] });
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["notifications"] }),
+      queryClient.invalidateQueries({ queryKey: ["coauthor-invites"] }),
+    ]);
+  };
+
+  const handleRespondInvite = async (inviteId, status) => {
+    try {
+      await dataProvider.respondCoAuthorInvite(inviteId, status);
+      queryClient.invalidateQueries({ queryKey: ["coauthor-invites"] });
+      toast({
+        title: status === "accepted" ? "Collaboration accepted!" : "Invite declined",
+        description: status === "accepted" ? "You are now credited as a co-author on this post." : "The invite was declined.",
+      });
+    } catch (err) {
+      toast({ title: "Failed", description: err.message, variant: "destructive" });
+    }
   };
 
   const onMarkAllRead = async () => {
@@ -64,6 +87,45 @@ export default function Notifications() {
             Mark all read
           </button>
         </div>
+
+        {pendingInvites.length > 0 && (
+          <div className="mb-6 space-y-2 px-1">
+            <p className="text-xs font-bold uppercase tracking-wider text-violet-300 px-1">
+              Co-Author Invites ({pendingInvites.length})
+            </p>
+            {pendingInvites.map((inv) => (
+              <div
+                key={inv.id}
+                className="p-4 rounded-2xl bg-violet-500/10 border border-violet-500/30 flex flex-col gap-3"
+              >
+                <div>
+                  <p className="text-sm font-semibold text-white">
+                    @{inv.fromUsername} invited you to co-author &ldquo;{inv.postTitle}&rdquo;
+                  </p>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Accepting adds your credit badge to the post on the feed.
+                  </p>
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleRespondInvite(inv.id, "accepted")}
+                    className="flex-1 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-bold text-white"
+                  >
+                    Accept Invite
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRespondInvite(inv.id, "declined")}
+                    className="flex-1 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold text-slate-300"
+                  >
+                    Decline
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
 
         {isLoading ? (
           <div className="space-y-4 px-2" aria-label="Loading notifications">

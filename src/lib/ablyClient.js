@@ -112,3 +112,18 @@ export async function subscribeAblyChat(chatId, handlers = {}) {
     presenceUnsub?.();
   };
 }
+
+/**
+ * Subscribe to real-time call signaling events for the authenticated user on `calls:{userId}`.
+ */
+export async function subscribeAblyCalls(userId, onCallEvent) {
+  const client = await getAblyClient();
+  const channel = client.channels.get(`calls:${userId}`);
+  const listener = (message) => {
+    onCallEvent?.(message?.data ?? message);
+  };
+  channel.subscribe("call_event", listener);
+  return () => {
+    channel.unsubscribe("call_event", listener);
+  };
+}

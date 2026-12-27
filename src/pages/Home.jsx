@@ -10,6 +10,7 @@ import { StatSkeleton } from "@/components/ui/StatSkeleton";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { dataProvider } from "@/api/dataProvider";
 import { feedPostPath } from "@/lib/feedLinks";
+import StoriesBar from "@/components/stories/StoriesBar";
 
 export default function Home() {
   const navigate = useNavigate();
@@ -57,6 +58,29 @@ export default function Home() {
           </div>
         </header>
 
+        {/* 24-Hour Stories Ring */}
+        <StoriesBar />
+
+        {/* Live Rooms Banner */}
+        <Link
+          to="/live"
+          className="flex items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-gradient-to-r from-rose-500/20 via-violet-500/15 to-blue-500/15 border border-rose-500/30 hover:border-rose-400/50 transition-colors"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="w-9 h-9 rounded-xl bg-rose-500/25 text-rose-400 flex items-center justify-center shrink-0">
+              <span className="material-symbols-outlined text-[20px]">podcasts</span>
+            </span>
+            <div className="min-w-0">
+              <p className="text-sm font-bold text-white flex items-center gap-1.5">
+                Live & Audio Spaces
+                <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
+              </p>
+              <p className="text-[11px] text-slate-300 truncate">Join creator broadcasts, send live gifts, or go live</p>
+            </div>
+          </div>
+          <span className="material-symbols-outlined text-slate-300">chevron_right</span>
+        </Link>
+
         {/* Mini Analytics Overview */}
         <motion.section 
           initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.2 }}
@@ -101,7 +125,7 @@ export default function Home() {
                </div>
                <div>
                  <h3 className="font-bold text-base">Camera</h3>
-                 <p className="text-xs text-blue-200 mt-0.5">Take a photo</p>
+                 <p className="text-xs text-blue-200 mt-0.5">Photo &amp; video</p>
                </div>
              </Link>
              <Link to="/upload" className="bg-white/5 border border-white/10 p-4 rounded-3xl hover:bg-white/10 hover:scale-[1.02] active:scale-[0.98] transition-all flex flex-col items-start gap-3 backdrop-blur-sm">

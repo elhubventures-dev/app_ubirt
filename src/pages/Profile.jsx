@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "@/lib/AuthContext";
 import { useCreatorStudio } from "@/hooks/useCreatorStudio";
 import { Card } from "@/components/ui/card";
@@ -15,9 +15,102 @@ import { ACHIEVEMENT_BADGES } from "@/lib/achievementBadges";
 import VerifiedBadge from "@/components/profile/VerifiedBadge";
 import ProfileQRSheet from "@/components/profile/ProfileQRSheet";
 import { StatSkeleton } from "@/components/ui/StatSkeleton";
+import { feedPostPath } from "@/lib/feedLinks";
+
+const PROFILE_TABS = [
+  { id: "grid", label: "Posts", icon: "grid_view" },
+  { id: "saved", label: "Saved", icon: "bookmark" },
+  { id: "liked", label: "Liked", icon: "favorite" },
+  { id: "reposts", label: "Reposts", icon: "repeat" },
+  { id: "analytics", label: "Analytics", icon: "bar_chart" },
+];
+
+function PostCollectionGrid({ posts, isLoading, emptyIcon, emptyTitle, emptySubtitle, onSelectPost, badgeType }) {
+  if (isLoading) {
+    return (
+      <div className="grid grid-cols-3 gap-1 md:gap-2">
+        {Array.from({ length: 6 }).map((_, i) => (
+          <div key={i} className="aspect-[3/4] bg-white/5 rounded-md sm:rounded-xl animate-pulse" />
+        ))}
+      </div>
+    );
+  }
+
+  if (!posts.length) {
+    return (
+      <div className="text-center py-16 px-4 bg-white/5 rounded-3xl border border-white/5 border-dashed">
+        <span className="material-symbols-outlined text-[48px] text-slate-600">{emptyIcon}</span>
+        <p className="text-slate-300 mt-4 font-semibold">{emptyTitle}</p>
+        <p className="text-slate-500 text-sm mt-1 mb-4">{emptySubtitle}</p>
+        <Link to="/feed" className={getButtonClasses("primary", "sm", "rounded-full")}>
+          Explore Feed
+        </Link>
+      </div>
+    );
+  }
+
+  return (
+    <div className="grid grid-cols-3 gap-1 md:gap-2">
+      {posts.map((post) => (
+        <button
+          key={post.id}
+          type="button"
+          onClick={() => onSelectPost(post)}
+          className="aspect-[3/4] bg-slate-800 rounded-md sm:rounded-xl overflow-hidden relative group text-left"
+        >
+          {post.media_url ? (
+            <img
+              src={post.media_url}
+              alt={post.caption || "Post"}
+              className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-110 opacity-85"
+              onError={(e) => {
+                e.currentTarget.src = `https://api.dicebear.com/9.x/shapes/svg?seed=${post.id}`;
+              }}
+            />
+          ) : (
+            <div className="w-full h-full flex flex-col items-center justify-center gap-2 text-slate-500">
+              <span className="material-symbols-outlined text-[32px]">image</span>
+              <span className="text-[10px] font-medium px-2 text-center truncate w-full">{post.caption || "Post"}</span>
+            </div>
+          )}
+          <div className="absolute top-1.5 right-1.5 flex items-center gap-1">
+            {post.subscribersOnly ? (
+              <span className="w-5 h-5 rounded-full bg-violet-600/90 text-white flex items-center justify-center">
+                <span className="material-symbols-outlined text-[12px]">lock</span>
+              </span>
+            ) : null}
+            {badgeType === "reposts" ? (
+              <span className="w-5 h-5 rounded-full bg-black/70 text-emerald-400 flex items-center justify-center">
+                <span className="material-symbols-outlined text-[12px]">repeat</span>
+              </span>
+            ) : null}
+          </div>
+          <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-transparent flex flex-col justify-end p-2">
+            <p className="text-white text-[10px] sm:text-xs font-semibold truncate">
+              {post.caption || (post.username ? `@${post.username}` : "Post")}
+            </p>
+            <div className="flex items-center gap-2 mt-0.5 text-[10px] text-slate-300">
+              <span className="inline-flex items-center gap-0.5">
+                <span className="material-symbols-outlined text-[12px] fill-1 text-red-400">favorite</span>
+                {formatCount(post.likes ?? 0)}
+              </span>
+              {post.views != null ? (
+                <span className="inline-flex items-center gap-0.5">
+                  <span className="material-symbols-outlined text-[12px]">visibility</span>
+                  {formatCount(post.views)}
+                </span>
+              ) : null}
+            </div>
+          </div>
+        </button>
+      ))}
+    </div>
+  );
+}
 
 export default function Profile() {
   const { user } = useAuth();
+  const navigate = useNavigate();
   const {
     data: stats,
     isLoading: isLoadingStats,
@@ -37,6 +130,7 @@ export default function Profile() {
   const [editDescription, setEditDescription] = useState("");
   const [showQR, setShowQR] = useState(false);
   const qrButtonRef = useRef(null);
+
   const { data: achievements } = useQuery({
     queryKey: ["achievements"],
     queryFn: () => dataProvider.getAchievements(),
@@ -45,6 +139,21 @@ export default function Profile() {
     queryKey: ["analytics", user?.id, 28],
     queryFn: () => dataProvider.getCreatorAnalytics(28),
     enabled: activeTab === "analytics",
+  });
+  const { data: savedPosts = [], isLoading: isLoadingSaved } = useQuery({
+    queryKey: ["profile-saved", user?.id],
+    queryFn: () => dataProvider.getSavedPosts?.() ?? [],
+    enabled: activeTab === "saved",
+  });
+  const { data: likedPosts = [], isLoading: isLoadingLiked } = useQuery({
+    queryKey: ["profile-liked", user?.id],
+    queryFn: () => dataProvider.getLikedPosts?.() ?? [],
+    enabled: activeTab === "liked",
+  });
+  const { data: repostedPosts = [], isLoading: isLoadingReposts } = useQuery({
+    queryKey: ["profile-reposts", user?.id],
+    queryFn: () => dataProvider.getRepostedPosts?.() ?? [],
+    enabled: activeTab === "reposts",
   });
   const { data: publicProfile } = useQuery({
     queryKey: ["public-profile", user?.username],
@@ -189,7 +298,7 @@ export default function Profile() {
               </>
             )}
           </div>
-          
+
           <div className="mt-4 flex gap-3 justify-center sm:justify-start">
             <Link to="/settings" className={getButtonClasses("secondary", "sm", "rounded-full px-6")}>
               Edit Profile
@@ -251,22 +360,24 @@ export default function Profile() {
       </div>
 
       {/* Tabs */}
-      <div className="mt-6 flex justify-center border-b border-white/5 relative shrink-0">
-        {["grid", "analytics"].map((tab) => (
+      <div className="mt-6 flex sm:justify-center border-b border-white/5 relative shrink-0 overflow-x-auto hide-scrollbar">
+        {PROFILE_TABS.map((tab) => (
           <button
-            key={tab}
-            onClick={() => setActiveTab(tab)}
-            className={`relative px-8 py-3 text-sm font-semibold uppercase tracking-wider transition-colors ${
-              activeTab === tab ? "text-white" : "text-slate-500"
+            key={tab.id}
+            type="button"
+            onClick={() => setActiveTab(tab.id)}
+            className={`relative px-4 sm:px-6 py-3 text-xs sm:text-sm font-semibold uppercase tracking-wider transition-colors inline-flex items-center gap-1.5 shrink-0 ${
+              activeTab === tab.id ? "text-white" : "text-slate-500 hover:text-slate-300"
             }`}
           >
-            {activeTab === tab && (
+            <span className="material-symbols-outlined text-[16px]">{tab.icon}</span>
+            {tab.label}
+            {activeTab === tab.id && (
               <motion.div
                 layoutId="profileTabIndicator"
                 className="absolute bottom-0 left-0 right-0 h-0.5 bg-[#3b82f6] shadow-[0_0_8px_rgba(59,130,246,0.8)]"
               />
             )}
-            {tab}
           </button>
         ))}
       </div>
@@ -274,7 +385,7 @@ export default function Profile() {
       {/* Tab Content */}
       <div className="mt-6 flex-1 min-h-[300px]">
         <AnimatePresence mode="wait">
-          {activeTab === "grid" ? (
+          {activeTab === "grid" && (
             <motion.div
               key="grid"
               initial={{ opacity: 0, y: 10 }}
@@ -319,19 +430,86 @@ export default function Profile() {
                           <span className="text-[10px] font-medium px-2 text-center truncate w-full">{upload.title || "Draft"}</span>
                         </div>
                       )}
+                      {upload.subscribers_only || upload.subscribersOnly ? (
+                        <span className="absolute top-1.5 right-1.5 w-5 h-5 rounded-full bg-violet-600/90 text-white flex items-center justify-center">
+                          <span className="material-symbols-outlined text-[12px]">lock</span>
+                        </span>
+                      ) : null}
                       <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent opacity-0 group-hover:opacity-100 transition-opacity flex flex-col justify-end p-2 sm:p-3">
-                         <p className="text-white text-[10px] sm:text-xs font-semibold truncate">{upload.title}</p>
-                         <div className="flex items-center justify-between mt-1">
-                           <span className="text-[10px] font-medium capitalize text-slate-300">{upload.status ?? "draft"}</span>
-                           <span className="material-symbols-outlined text-white text-[16px]">edit</span>
-                         </div>
+                        <p className="text-white text-[10px] sm:text-xs font-semibold truncate">{upload.title}</p>
+                        <div className="flex items-center justify-between mt-1">
+                          <span className="text-[10px] font-medium capitalize text-slate-300">{upload.status ?? "draft"}</span>
+                          <span className="material-symbols-outlined text-white text-[16px]">edit</span>
+                        </div>
                       </div>
                     </button>
                   ))}
                 </div>
               )}
             </motion.div>
-          ) : (
+          )}
+
+          {activeTab === "saved" && (
+            <motion.div
+              key="saved"
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              transition={{ duration: 0.2 }}
+            >
+              <PostCollectionGrid
+                posts={savedPosts}
+                isLoading={isLoadingSaved}
+                emptyIcon="bookmark"
+                emptyTitle="No saved posts yet"
+                emptySubtitle="Tap the bookmark icon on any post to save it here."
+                onSelectPost={(post) => navigate(feedPostPath(post.id))}
+                badgeType="saved"
+              />
+            </motion.div>
+          )}
+
+          {activeTab === "liked" && (
+            <motion.div
+              key="liked"
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              transition={{ duration: 0.2 }}
+            >
+              <PostCollectionGrid
+                posts={likedPosts}
+                isLoading={isLoadingLiked}
+                emptyIcon="favorite"
+                emptyTitle="No liked posts yet"
+                emptySubtitle="Posts you like in the feed will show up here."
+                onSelectPost={(post) => navigate(feedPostPath(post.id))}
+                badgeType="liked"
+              />
+            </motion.div>
+          )}
+
+          {activeTab === "reposts" && (
+            <motion.div
+              key="reposts"
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              transition={{ duration: 0.2 }}
+            >
+              <PostCollectionGrid
+                posts={repostedPosts}
+                isLoading={isLoadingReposts}
+                emptyIcon="repeat"
+                emptyTitle="No reposts yet"
+                emptySubtitle="Repost content from the share sheet to feature it here."
+                onSelectPost={(post) => navigate(feedPostPath(post.id))}
+                badgeType="reposts"
+              />
+            </motion.div>
+          )}
+
+          {activeTab === "analytics" && (
             <motion.div
               key="analytics"
               initial={{ opacity: 0, y: 10 }}
@@ -359,26 +537,28 @@ export default function Profile() {
               </div>
 
               <Card className="p-5 bg-gradient-to-br from-[#0d5bba]/10 to-transparent border-[#0d5bba]/20 mt-4">
-                 <div className="flex justify-between items-center mb-4">
-                   <h3 className="font-semibold text-lg">Growth Trajectory</h3>
-                   <span className="text-xs px-2 py-1 bg-[#3b82f6]/20 text-[#3b82f6] rounded-full font-bold">
-                     {(analytics?.growthPct ?? 0) >= 0 ? "+" : ""}{analytics?.growthPct ?? 0}% this period
-                   </span>
-                 </div>
-                 <div className="h-40 flex items-end justify-between gap-1 sm:gap-2 px-2">
-                    {(analytics?.chartData ?? [0, 0, 0, 0, 0, 0, 0]).map((h, i) => (
-                      <div key={i} className="w-full bg-[#3b82f6] rounded-t-sm" style={{ height: `${h}%`, opacity: 0.5 + (i * 0.05) }} />
-                    ))}
-                 </div>
-                 <div className="flex justify-between mt-2 text-xs text-slate-500 px-2 font-medium">
-                   <span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span>
-                 </div>
+                <div className="flex justify-between items-center mb-4">
+                  <h3 className="font-semibold text-lg">Growth Trajectory</h3>
+                  <span className="text-xs px-2 py-1 bg-[#3b82f6]/20 text-[#3b82f6] rounded-full font-bold">
+                    {(analytics?.growthPct ?? 0) >= 0 ? "+" : ""}{analytics?.growthPct ?? 0}% this period
+                  </span>
+                </div>
+                <div className="h-40 flex items-end justify-between gap-1 sm:gap-2 px-2">
+                  {(analytics?.chartData ?? [0, 0, 0, 0, 0, 0, 0]).map((h, i) => (
+                    <div key={i} className="w-full bg-[#3b82f6] rounded-t-sm" style={{ height: `${h}%`, opacity: 0.5 + i * 0.05 }} />
+                  ))}
+                </div>
+                <div className="flex justify-between mt-2 text-xs text-slate-500 px-2 font-medium">
+                  <span>{analytics?.dateRange?.startLabel ?? "Start"}</span>
+                  <span>{analytics?.dateRange?.midLabel ?? "Mid"}</span>
+                  <span>{analytics?.dateRange?.endLabel ?? "Today"}</span>
+                </div>
               </Card>
 
               <div className="pt-4 flex justify-center">
-                 <Link to="/analytics" className={getButtonClasses("primary", "md", "rounded-full px-8")}>
-                    View Detailed Analytics
-                 </Link>
+                <Link to="/analytics" className={getButtonClasses("primary", "md", "rounded-full px-8")}>
+                  View Detailed Analytics
+                </Link>
               </div>
             </motion.div>
           )}

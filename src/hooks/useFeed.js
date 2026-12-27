@@ -36,7 +36,10 @@ export function useFeed(feedType = "foryou") {
         queryClient.setQueryData(["feed", feedType], context.previous);
       }
     },
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ["feed"] }),
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: ["feed"] });
+      queryClient.invalidateQueries({ queryKey: ["profile-liked"] });
+    },
   });
 
   const bookmarkMutation = useMutation({
@@ -57,7 +60,10 @@ export function useFeed(feedType = "foryou") {
         queryClient.setQueryData(["feed", feedType], context.previous);
       }
     },
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ["feed"] }),
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: ["feed"] });
+      queryClient.invalidateQueries({ queryKey: ["profile-saved"] });
+    },
   });
 
   const commentMutation = useMutation({

@@ -152,8 +152,15 @@ export function useChatMessages(chatId) {
   }, [chatId, queryClient, user?.id]);
 
   const sendMutation = useMutation({
-    mutationFn: ({ text, attachment, replyToId, sharedPostId }) =>
-      dataProvider.sendMessage(chatId, text, attachment, { replyToId, sharedPostId }),
+    mutationFn: ({ text, attachment, replyToId, sharedPostId, ppvPriceCoins, forwardedFromId, isCallLog, callMeta }) =>
+      dataProvider.sendMessage(chatId, text, attachment, {
+        replyToId,
+        sharedPostId,
+        ppvPriceCoins,
+        forwardedFromId,
+        isCallLog,
+        callMeta,
+      }),
     onSuccess: (newMsg) => {
       hapticMessageSent();
       queryClient.setQueryData(["messages", chatId], (old) => {
@@ -161,6 +168,53 @@ export function useChatMessages(chatId) {
         if (old.some((m) => m.id === newMsg.id)) return old;
         return [...old, newMsg];
       });
+      queryClient.invalidateQueries({ queryKey: ["conversations"] });
+    },
+  });
+
+  const editMutation = useMutation({
+    mutationFn: ({ messageId, text }) => dataProvider.editMessage(chatId, messageId, text),
+    onSuccess: (_updated, { messageId, text }) => {
+      queryClient.setQueryData(["messages", chatId], (old) =>
+        (old ?? []).map((m) =>
+          m.id === messageId ? { ...m, text: text.trim(), editedAt: new Date().toISOString() } : m
+        )
+      );
+      queryClient.invalidateQueries({ queryKey: ["conversations"] });
+    },
+  });
+
+  const forwardMutation = useMutation({
+    mutationFn: ({ targetChatId, sourceMessage }) =>
+      dataProvider.forwardMessage(targetChatId, sourceMessage),
+    onSuccess: (_res, { targetChatId }) => {
+      queryClient.invalidateQueries({ queryKey: ["messages", targetChatId] });
+      queryClient.invalidateQueries({ queryKey: ["conversations"] });
+    },
+  });
+
+  const unlockPpvMutation = useMutation({
+    mutationFn: ({ messageId, priceCoins }) =>
+      dataProvider.unlockPpvMessage(chatId, messageId, priceCoins),
+    onSuccess: (_res, { messageId }) => {
+      queryClient.setQueryData(["messages", chatId], (old) =>
+        (old ?? []).map((m) => (m.id === messageId ? { ...m, ppvUnlocked: true } : m))
+      );
+      queryClient.invalidateQueries({ queryKey: ["wallet-balance"] });
+    },
+  });
+
+  const logCallMutation = useMutation({
+    mutationFn: ({ callType, status, durationSec }) =>
+      dataProvider.logCallMessage(chatId, { callType, status, durationSec }),
+    onSuccess: (newMsg) => {
+      if (newMsg) {
+        queryClient.setQueryData(["messages", chatId], (old) => {
+          if (!old) return [newMsg];
+          if (old.some((m) => m.id === newMsg.id)) return old;
+          return [...old, newMsg];
+        });
+      }
       queryClient.invalidateQueries({ queryKey: ["conversations"] });
     },
   });
@@ -195,6 +249,11 @@ export function useChatMessages(chatId) {
     onlineUsers,
     sendMessage: sendMutation.mutateAsync,
     isSending: sendMutation.isPending,
+    editMessage: editMutation.mutateAsync,
+    isEditing: editMutation.isPending,
+    forwardMessage: forwardMutation.mutateAsync,
+    unlockPpvMessage: unlockPpvMutation.mutateAsync,
+    logCallMessage: logCallMutation.mutateAsync,
     deleteMessage: deleteMutation.mutateAsync,
     isDeleting: deleteMutation.isPending,
     toggleReaction: reactionMutation.mutateAsync,
